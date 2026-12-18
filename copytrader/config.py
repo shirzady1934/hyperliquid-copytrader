@@ -114,6 +114,7 @@ class Config:
     copy_small_at_minimum: bool = False
     target_include_spot: bool = False
     live_feed: bool = True
+    stop_loss_pct: float = 0.0
 
     @property
     def base_url(self) -> str:
@@ -191,5 +192,6 @@ def load_config(env_file: Path) -> tuple[Config, list[str]]:
         copy_small_at_minimum=_bool("COPY_SMALL_AT_MINIMUM", False),
         target_include_spot=_bool("TARGET_INCLUDE_SPOT", False),
         live_feed=_bool("LIVE_FEED", True),
+        stop_loss_pct=_float("STOP_LOSS_PCT", 0.0, 0.0, 0.95),
     )
     return cfg, warnings

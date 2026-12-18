@@ -255,7 +255,8 @@ def test_rejection_is_logged_not_raised(tmp_path, caplog):
     assert "Insufficient margin" in caplog.text
 
 
-def test_emergency_stop_closes_and_persists(tmp_path):
+def test_emergency_stop_closes_and_persists(tmp_path, monkeypatch):
+    monkeypatch.setattr("copytrader.bot.STOP_CONFIRM_GAP", 0.0)  # readings come ms apart here
     v = FakeVenue()
     v.pos[TARGET] = {"BTC": 20.0}
     cfg = make_cfg(tmp_path, stop_equity_usd=4_000)
@@ -896,7 +897,8 @@ def test_close_all_keeps_going_after_a_network_error(tmp_path):
     assert any("all of the bot's positions are closed" in m for m in inbox.msgs)
 
 
-def test_stop_loss_retries_an_unfilled_close_with_a_wider_limit(tmp_path):
+def test_stop_loss_retries_an_unfilled_close_with_a_wider_limit(tmp_path, monkeypatch):
+    monkeypatch.setattr("copytrader.bot.STOP_CONFIRM_GAP", 0.0)  # readings come ms apart here
     v = FakeVenue()
     v.pos[TARGET] = {"BTC": 20.0}
     cfg = make_cfg(tmp_path, stop_equity_usd=4_000)
@@ -942,7 +944,8 @@ def test_zero_balance_reading_does_not_size_from_capital(tmp_path):
     assert v.pos[ME]["BTC"] == held
 
 
-def test_restart_below_stop_closes_the_bots_positions(tmp_path):
+def test_restart_below_stop_closes_the_bots_positions(tmp_path, monkeypatch):
+    monkeypatch.setattr("copytrader.bot.STOP_CONFIRM_GAP", 0.0)  # readings come ms apart here
     v = FakeVenue()
     v.pos[TARGET] = {"BTC": 20.0}
     cfg = make_cfg(tmp_path, stop_equity_usd=4_000)
@@ -1227,3 +1230,50 @@ def test_settings_that_would_silently_misbehave_are_refused(tmp_path, monkeypatc
     env.chmod(0o600)
     with pytest.raises(ConfigError, match=name):
         load_config(env)
+
+
+
+# ---------------- percentage stop-loss ----------------
+
+
+def test_percentage_stop_follows_deposits_and_needs_two_spaced_readings(tmp_path):
+    v = FakeVenue()
+    v.equity[ME] = 1000.0
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, inbox = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25, stop_equity_usd=0.0)
+    bot.start(); bot.step()
+    assert bot.stop_level() == pytest.approx(750)
+    v.ledger_rows = [_send(NOW * 1000 + 1_000, OTHER, ME, 500.0)]  # deposit: level moves up
+    v.equity[ME] = 1500.0; t[0] += 60; bot.step()
+    assert bot.stop_level() == pytest.approx(1125)
+    v.equity[ME] = 1100.0  # a real loss below the new level
+    t[0] += 60; bot.step()           # first reading
+    t[0] += 1; bot.step()            # 1 s later (live feed): not counted as the second
+    assert not bot.state.stopped
+    t[0] += 5
+    with pytest.raises(SystemExit):
+        bot.step()                   # second reading, 6 s after the first
+    assert bot.state.stopped and "STOP-LOSS" in "\n".join(inbox.msgs) and "$1,125.00" in "\n".join(inbox.msgs)
+
+
+def test_withdrawal_does_not_trigger_the_percentage_stop(tmp_path):
+    v = FakeVenue()
+    v.equity[ME] = 1075.0
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25, stop_equity_usd=0.0)
+    bot.start(); bot.step()
+    v.ledger_rows = [{"time": NOW * 1000 + 1_000, "delta": {"type": "withdraw", "usdc": "699.0", "fee": "1.0"}}]
+    v.equity[ME] = 375.0  # balance falls because money was taken out, not lost
+    for _ in range(4):
+        t[0] += 10; bot.step()
+    assert not bot.state.stopped and bot.stop_level() == pytest.approx(375 * 0.75)
+
+
+def test_status_shows_the_percentage_stop(tmp_path):
+    from copytrader.telegram import make_handler
+
+    v = FakeVenue(); v.equity[ME] = 1075.0
+    bot, _ = live_bot(tmp_path, v, stop_loss_pct=0.25, stop_equity_usd=0.0)
+    bot.start(); bot.step()
+    assert "Stop-loss at: $806.25 (after losing 25% of what you put in)" in make_handler(bot)("/status")

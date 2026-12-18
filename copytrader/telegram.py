@@ -336,8 +336,10 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
                 if live:
                     pos += f" · PnL {_money(sum(r['upnl'] for r in mine))}"
             lines.append(pos)
-            if bot.cfg.stop_equity_usd > 0:
-                lines.append(f"🛑 Stop-loss at: ${bot.cfg.stop_equity_usd:,.2f}")
+            level = bot.stop_level()
+            if level:
+                how = f" (after losing {bot.cfg.stop_loss_pct:.0%} of what you put in)" if bot.cfg.stop_loss_pct > 0 and level != bot.cfg.stop_equity_usd else ""
+                lines.append(f"🛑 Stop-loss at: ${level:,.2f}{how}")
             lines += ["", f"🎯 Target: ${snap['target_equity']:,.0f} · {len(snap['target'])} position(s) · you copy {snap['ratio']:.6f}x"]
             if snap["ignored"]:
                 lines.append("⏳ Waiting for target's next trade in: " + ", ".join(sorted(snap["ignored"])))

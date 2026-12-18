@@ -32,6 +32,7 @@ AGENT_CHECK_SECONDS = 6 * 3600
 AGENT_WARN_DAYS = (14, 7, 3, 1)
 HEARTBEAT_SECONDS = 24 * 3600
 STOP_CONFIRMATIONS = 2  # equity must read below the stop this many cycles in a row
+STOP_CONFIRM_GAP = 5.0  # seconds: the live feed can make checks 1 s apart, too close to call two readings
 COOLDOWN_START, COOLDOWN_MAX = 60.0, 1800.0
 FLOWS_REFRESH_SECONDS = 30  # how often deposits/withdrawals are re-read for the profit figure
 FLOWS_JUMP = 0.02  # equity moved this much since that read (a deposit?): read them again soon, hide profit meanwhile
@@ -287,6 +288,7 @@ class CopyTrader:
         self._flows_equity: float | None = None  # equity at the last good read of the flows; None = not known
         self._paused_plan: tuple = ()
         self._below_stop = 0
+        self._below_stop_at = 0.0
         self._cannot_size = False  # log 'cannot size trades' once, not every cycle
         # (coin, reduce_only) -> (until, last delay). Closing has its own pause, so a rejected open never delays a close.
         self._cooldown: dict[tuple[str, bool], tuple[float, float]] = {}
@@ -353,15 +355,18 @@ class CopyTrader:
                     else " Deposit USDC on app.hyperliquid.xyz, and check HL_ACCOUNT_ADDRESS is your main wallet address."
                 )
                 raise SystemExit(f"your Perps balance on {_short(cfg.account_address)} is $0.{hint}")
-            if cfg.stop_equity_usd > 0 and equity < cfg.stop_equity_usd:
+            self._read_flows(self.clock(), equity)
+            level = self.stop_level()
+            if level and equity < level:
                 if not self.state.owned or self.plan_only:
                     raise SystemExit(
-                        f"your equity ${equity:,.2f} is already below STOP_EQUITY_USD ${cfg.stop_equity_usd:,.2f}. Lower it in .env."
+                        f"your equity ${equity:,.2f} is already below the stop-loss ${level:,.2f}. "
+                        "Lower STOP_EQUITY_USD / STOP_LOSS_PCT in .env, or delete state.json to count from today's balance."
                     )
                 # It fell while the bot was off and the bot holds positions: the stop-loss in the loop closes them.
                 log.warning(
-                    "equity $%.2f is below STOP_EQUITY_USD $%.2f: the stop-loss will close the bot's positions (%s)",
-                    equity, cfg.stop_equity_usd, ", ".join(sorted(self.state.owned)),
+                    "equity $%.2f is below the stop-loss $%.2f: the stop-loss will close the bot's positions (%s)",
+                    equity, level, ", ".join(sorted(self.state.owned)),
                 )
             log.info("account %s equity $%.2f", _short(cfg.account_address), equity)
 
@@ -453,15 +458,8 @@ class CopyTrader:
         if not self.state.start_ms and real_equity > 0:
             self.state.start_ms, self.state.start_equity = now * 1000, real_equity
             self._save()
-        if cfg.account_address and self.state.start_ms and (
-            now - self._flows_at > FLOWS_REFRESH_SECONDS or (self._flows_stale(real_equity) and now - self._flows_at >= FLOWS_MIN_GAP)
-        ):
-            try:
-                self._flows = net_perp_flows(self.venue.ledger(cfg.account_address, int(self.state.start_ms)), cfg.account_address, self.state.start_ms)
-                self._flows_at, self._flows_equity = now, real_equity
-            except Exception as e:  # only the profit figure depends on it: never stop trading for this
-                self._flows_equity = None  # not known until the next good read: show no profit rather than a wrong one
-                log.debug("could not read deposits/withdrawals: %s", e)
+        if now - self._flows_at > FLOWS_REFRESH_SECONDS or (self._flows_stale(real_equity) and now - self._flows_at >= FLOWS_MIN_GAP):
+            self._read_flows(now, real_equity)
 
         if self.close_all_requested:
             self.close_all_requested = False
@@ -472,11 +470,18 @@ class CopyTrader:
             self.notify("PAUSED. Send /resume to copy again.")
             return []
 
-        if cfg.stop_equity_usd > 0 and not cfg.dry_run and real_equity < cfg.stop_equity_usd:
-            self._below_stop += 1
+        level = self.stop_level()
+        if level and not cfg.dry_run and real_equity < level and self._flows_stale(real_equity):
+            # A withdrawal also lowers the balance: read deposits/withdrawals again before calling it a loss.
+            self._read_flows(now, real_equity)
+            level = self.stop_level()
+        if level and not cfg.dry_run and real_equity < level:
+            if self._below_stop == 0 or now - self._below_stop_at >= STOP_CONFIRM_GAP:
+                self._below_stop += 1
+                self._below_stop_at = now
             if self._below_stop >= STOP_CONFIRMATIONS:
                 self._emergency_stop(real_equity, mine, mids)
-            log.warning("equity $%.2f below STOP_EQUITY_USD; confirming on the next check", real_equity)
+            log.warning("equity $%.2f below the stop-loss $%.2f; confirming on a check at least %.0fs later", real_equity, level, STOP_CONFIRM_GAP)
             return []
         self._below_stop = 0
 
@@ -598,6 +603,28 @@ class CopyTrader:
                     del self._cooldown[key]
                 if self._last_problem.get(c) != "yours":
                     self._last_problem.pop(c, None)
+
+    def _read_flows(self, now: float, equity: float) -> None:
+        """Re-read deposits and withdrawals since the start (for profit and the percentage stop-loss)."""
+        cfg = self.cfg
+        if not (cfg.account_address and self.state.start_ms):
+            return
+        try:
+            self._flows = net_perp_flows(self.venue.ledger(cfg.account_address, int(self.state.start_ms)), cfg.account_address, self.state.start_ms)
+            self._flows_at, self._flows_equity = now, equity
+        except Exception as e:  # only profit and the stop level depend on it: never stop trading for this
+            self._flows_equity = None  # not known until the next good read: show no profit rather than a wrong one
+            log.debug("could not read deposits/withdrawals: %s", e)
+
+    def stop_level(self) -> float | None:
+        """Balance at which the stop-loss fires: STOP_EQUITY_USD, or STOP_LOSS_PCT below the money put in
+        (starting balance + deposits - withdrawals), whichever is higher. None = no stop-loss."""
+        levels = []
+        if self.cfg.stop_equity_usd > 0:
+            levels.append(self.cfg.stop_equity_usd)
+        if self.cfg.stop_loss_pct > 0 and self.state.start_equity > 0:
+            levels.append((self.state.start_equity + self._flows) * (1 - self.cfg.stop_loss_pct))
+        return max(levels) if levels else None
 
     def _flows_stale(self, equity: float) -> bool:
         """True when the last read of deposits/withdrawals does not explain the balance: never read,
@@ -755,9 +782,10 @@ class CopyTrader:
             self.notify(f"FILLED: {short}")
 
     def _emergency_stop(self, equity: float, mine: dict[str, Position], mids: dict[str, float]) -> None:
-        log.critical("equity %.2f is below STOP_EQUITY_USD %.2f: stopping", equity, self.cfg.stop_equity_usd)
+        level = self.stop_level() or 0.0
+        log.critical("equity %.2f is below the stop-loss %.2f: stopping", equity, level)
         self.notify(
-            f"STOP-LOSS: account equity ${equity:,.2f} is below ${self.cfg.stop_equity_usd:,.2f}. "
+            f"STOP-LOSS: account equity ${equity:,.2f} is below ${level:,.2f}. "
             + ("Closing the bot's positions and stopping." if self.cfg.close_on_stop else "Stopping; positions left open.")
         )
         if self.cfg.close_on_stop:

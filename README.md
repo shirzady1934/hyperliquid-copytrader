@@ -24,7 +24,8 @@ can't leave you out of sync: the next check fixes it.
   `/status` shows the date.
 - **Leverage caps:** total exposure ≤ `MAX_TOTAL_LEVERAGE` × your equity; per-coin leverage is the target's,
   capped at `MAX_COIN_LEVERAGE`.
-- **Account stop-loss:** if equity reads below `STOP_EQUITY_USD` on two checks in a row (one bad reading is
+- **Account stop-loss:** if equity reads below the stop level (`STOP_LOSS_PCT` below the money you put in, deposits and
+  withdrawals counted, or a fixed `STOP_EQUITY_USD`) on two checks at least 5 s apart (one bad reading is
   ignored), it closes the positions it opened, tells you if any are still open, and stops. It refuses to start
   again until you delete `state.json`. A close that does not fill is retried with a wider price limit (2×, then 4×
   `SLIPPAGE`). If equity is already below the stop when the bot restarts and it holds positions, it closes them.
@@ -112,5 +113,5 @@ no balance). Exit codes: 0 stopped by you, 1 crashed, 2 stop-loss, 3 needs your 
 ## Important
 
 - Don't trade the copied coins by hand on the same account while the bot runs.
-- Set `STOP_EQUITY_USD` for your account size (375 is set for a ~$500 account).
+- `STOP_LOSS_PCT=0.25` stops the bot after a 25% loss and follows your deposits and withdrawals by itself.
 - The target's past results don't promise future ones. Only use money you can afford to lose.
