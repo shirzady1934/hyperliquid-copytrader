@@ -21,6 +21,7 @@ if TYPE_CHECKING:
 log = logging.getLogger("copytrader.telegram")
 
 MAX_LEN = 4000  # Telegram's limit is 4096 characters
+CLOCK_SLACK_SECONDS = 30  # a command dated earlier than the bot's start minus this was sent while it was off
 
 HELP = """Use the buttons at the bottom of the chat:
 💰 Status - balance, profit, running or paused
@@ -65,8 +66,8 @@ class Telegram:
         self._token = token
         self.chat_id = str(chat_id)
         self._session = requests.Session()
-        if proxy:
-            self._session.proxies = {"https": proxy, "http": proxy}
+        # Passed on every request: Session.proxies would lose to HTTPS_PROXY/HTTP_PROXY from the environment.
+        self._proxies = {"https": proxy, "http": proxy} if proxy else None
         self._timeout = timeout
         self._outbox: queue.Queue[tuple[str, dict] | None] = queue.Queue(maxsize=500)
         self._stop = threading.Event()
@@ -78,7 +79,7 @@ class Telegram:
         """params go to Telegram as-is (note getUpdates has its own `timeout` param)."""
         url = f"https://api.telegram.org/bot{self._token}/{method}"
         try:
-            r = self._session.post(url, json=params, timeout=http_timeout or self._timeout)
+            r = self._session.post(url, json=params, timeout=http_timeout or self._timeout, proxies=self._proxies)
             data = r.json()
         except (requests.RequestException, ValueError) as e:
             # Request errors contain the URL, and the URL contains the token: never pass them on as-is.
@@ -100,6 +101,9 @@ class Telegram:
         except queue.Full:
             log.warning("telegram outbox full, dropping a message")
 
+    def _post(self, text: str, markup: dict, http_timeout: float = 20) -> None:
+        self._call("sendMessage", http_timeout=http_timeout, chat_id=self.chat_id, text=text, disable_web_page_preview=True, reply_markup=markup)
+
     def _sender(self) -> None:
         while True:
             item = self._outbox.get()
@@ -108,7 +112,7 @@ class Telegram:
             text, markup = item
             for attempt in range(5):
                 try:
-                    self._call("sendMessage", http_timeout=20, chat_id=self.chat_id, text=text, disable_web_page_preview=True, reply_markup=markup)
+                    self._post(text, markup)
                     break
                 except TelegramError as e:
                     wait = min(2**attempt * 2, 30)
@@ -159,12 +163,14 @@ class Telegram:
             self.send("Cancelled. Nothing was closed.")
 
     def _poller(self, handle: Callable[[str], Any]) -> None:
+        started = time.time()
         offset = None
         try:  # the "/" menu in the chat
             self._call("setMyCommands", http_timeout=20, commands=MENU)
         except TelegramError as e:
             log.debug("telegram: %s", e)
         # Skip commands sent while the bot was off, so an old /closeall is not run by surprise.
+        # (If this fails, the date check below still drops them.)
         try:
             old = self._call("getUpdates", http_timeout=20, offset=-1)
             if old:
@@ -184,6 +190,7 @@ class Telegram:
                     log.warning("telegram poll failed (%s), retry in %ss", e, wait)
                 self._stop.wait(wait)
                 continue
+            old: list[str] = []
             for u in updates:
                 offset = u["update_id"] + 1
                 if "callback_query" in u:
@@ -199,7 +206,13 @@ class Telegram:
                         warned.add(chat)
                         log.warning("telegram: ignoring message from unknown chat %s", chat)
                     continue
+                if float(msg.get("date") or started) < started - CLOCK_SLACK_SECONDS:
+                    old.append(text)
+                    continue
                 self._reply(handle, text)
+            if old:
+                log.warning("telegram: ignored %d command(s) sent while the bot was off: %s", len(old), old)
+                self.send("Ignored, because they were sent while the bot was off: " + ", ".join(old)[:500] + "\nSend them again if you still want them.")
 
     def start(self, handle: Callable[[str], Any]) -> None:
         for target, args in ((self._sender, ()), (self._poller, (handle,))):
@@ -210,6 +223,20 @@ class Telegram:
     def stop(self, flush_seconds: float = 10) -> None:
         """Send what is still queued (up to flush_seconds), then stop."""
         self._stop.set()
+        if not self._threads:  # never started (the bot failed before it could): send the queue from here
+            end = time.monotonic() + flush_seconds
+            while time.monotonic() < end:
+                try:
+                    item = self._outbox.get_nowait()
+                except queue.Empty:
+                    return
+                if item is None:
+                    return
+                try:
+                    self._post(*item, http_timeout=max(1.0, min(20.0, end - time.monotonic())))
+                except TelegramError as e:
+                    log.warning("telegram send failed (%s)", e)
+            return
         try:
             self._outbox.put_nowait(None)
         except queue.Full:
@@ -281,6 +308,8 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
                 lines.append(f"📈 Profit since bot start: {_money(snap['profit'])}")
                 if abs(snap.get("net_deposits") or 0) >= 0.01:
                     lines.append(f"💵 You added since start: {_money(snap['net_deposits'])} (not counted as profit)")
+            elif snap.get("start_equity"):
+                lines.append("📈 Profit since bot start: checking deposits/withdrawals, ask again in a few seconds")
             pos = f"📊 Open positions: {len(mine)}"
             if mine:
                 pos += f" · worth ${sum(abs(r['value']) for r in mine):,.2f}"
@@ -348,15 +377,30 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
 
 
 def find_chat_id(token: str, proxy: str = "") -> int:
-    """For setup: wait for any message to the bot and return the sender's chat id."""
+    """For setup: wait for a NEW message to the bot and return the sender's chat id. Anyone can
+    message a bot, so messages sent before this started are skipped and the sender is shown."""
     tg = Telegram(token, "0", proxy)
     name = tg.check()
+    started = time.time()
     print(f"Open Telegram, find @{name}, and send it any message (for example: hi). Waiting...")
     offset = None
+    try:  # skip what is already waiting
+        old = tg._call("getUpdates", http_timeout=20, offset=-1)
+        if old:
+            offset = old[-1]["update_id"] + 1
+    except TelegramError:
+        pass  # the date check below skips them too
     while True:
         updates = tg._call("getUpdates", http_timeout=45, offset=offset, timeout=30)
         for u in updates:
             offset = u["update_id"] + 1
-            chat = (u.get("message") or {}).get("chat")
-            if chat:
-                return int(chat["id"])
+            msg = u.get("message") or {}
+            chat = msg.get("chat")
+            if not chat or float(msg.get("date") or 0) < started - CLOCK_SLACK_SECONDS:
+                continue
+            who = msg.get("from") or {}
+            sender = " ".join(x for x in (who.get("first_name"), who.get("last_name")) if x) or "unknown"
+            if who.get("username"):
+                sender += f" (@{who['username']})"
+            print(f"Got a message from {sender}: {str(msg.get('text', ''))[:50]!r}. If that is not you, run this again.")
+            return int(chat["id"])

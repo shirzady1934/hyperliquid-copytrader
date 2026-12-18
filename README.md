@@ -26,12 +26,14 @@ can't leave you out of sync: the next check fixes it.
   capped at `MAX_COIN_LEVERAGE`.
 - **Account stop-loss:** if equity reads below `STOP_EQUITY_USD` on two checks in a row (one bad reading is
   ignored), it closes the positions it opened, tells you if any are still open, and stops. It refuses to start
-  again until you delete `state.json`.
-- **Leaves your own trades alone:** it only touches coins it opened itself.
+  again until you delete `state.json`. A close that does not fill is retried with a wider price limit (2×, then 4×
+  `SLIPPAGE`). If equity is already below the stop when the bot restarts and it holds positions, it closes them.
+- **Leaves your own trades alone:** it only touches coins it opened itself. If you hold a coin yourself, it does not
+  copy the target's trades in that coin (it tells you once).
 - **Doesn't jump into old trades:** with `COPY_EXISTING_POSITIONS=false`, positions the target already held
   when you first started are skipped until the target closes them.
 - **Rejected orders back off** (1 → 2 → 4 … up to 30 minutes) instead of retrying every 10 seconds, and you
-  get one Telegram message per problem, not a flood.
+  get one Telegram message per problem, not a flood. A rejected order to open or add never delays a close.
 - **Network problems:** every request has a 30 s timeout; failed checks are retried; Telegram tells you if
   checks keep failing and when it works again.
 - **Pause survives restarts.** Only one copy can run per state file. The key never appears in logs.
@@ -66,7 +68,8 @@ You get a message when the bot starts or stops, the target opens/adds/reduces/cl
 or is rejected, checks keep failing, the stop-loss triggers, the API wallet is about to expire, and once a day a
 short summary.
 
-Commands (only from your own chat id; everyone else is ignored):
+Commands (only from your own chat id; everyone else is ignored). Commands sent while the bot was off are ignored,
+and you are told, so an old `/closeall` never runs by surprise:
 
 | Command | What it does |
 |---|---|

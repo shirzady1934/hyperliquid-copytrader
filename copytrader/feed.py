@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import time
 from typing import Callable
 
 import websocket
@@ -18,6 +19,7 @@ log = logging.getLogger("copytrader.feed")
 
 PING_SECONDS = 30  # Hyperliquid closes connections that are quiet for 60 s
 MAX_BACKOFF = 60
+STABLE_SECONDS = 60  # a connection that lasted this long resets the reconnect back-off
 
 
 def ws_url(base_url: str) -> str:
@@ -54,25 +56,33 @@ class FillFeed:
         backoff, failures = 1.0, 0
         sub = json.dumps({"method": "subscribe", "subscription": {"type": "userFills", "user": self.address}})
         while not self._stop.is_set():
+            up_since = None
             try:
                 self._ws = websocket.create_connection(self.url, timeout=15)
                 self._ws.send(sub)
                 self._ws.settimeout(PING_SECONDS)
                 self.connected = True
+                up_since = time.monotonic()
                 log.info("live feed connected: trades of the target reach the bot instantly")
-                backoff, failures = 1.0, 0
+                unanswered = False
                 while not self._stop.is_set():
                     try:
                         raw = self._ws.recv()
                     except websocket.WebSocketTimeoutException:
+                        if unanswered:  # not even a pong for the last ping: the connection is dead
+                            raise ConnectionError(f"no reply for {2 * PING_SECONDS} s") from None
                         self._ws.send(json.dumps({"method": "ping"}))
+                        unanswered = True
                         continue
                     if not raw:
                         raise ConnectionError("closed by server")
+                    unanswered = False
                     self.handle(raw)
             except Exception as e:
                 if self._stop.is_set():
                     break
+                if up_since is not None and time.monotonic() - up_since >= STABLE_SECONDS:
+                    backoff, failures = 1.0, 0  # it worked for a while: start the back-off from 1 s again
                 failures += 1
                 if failures in (1, 5) or failures % 50 == 0:
                     log.warning("live feed down (%s: %s); the regular check still runs. Reconnecting in %.0fs", type(e).__name__, e, backoff)

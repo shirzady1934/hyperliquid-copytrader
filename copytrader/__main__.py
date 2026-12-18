@@ -75,7 +75,7 @@ def main() -> int:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             log.error("another copytrader is already running with %s; stop it first", cfg.state_file)
-            return 1
+            return 3  # restarting cannot fix this, so the service must not retry it
 
     stopping = False
 
@@ -149,7 +149,10 @@ def main() -> int:
                 bot.notify(f"Bot stopped (exit code {code}). It will NOT restart by itself.")
     except Exception as e:
         log.exception("unexpected error, stopping")
-        bot.notify(f"Bot CRASHED: {type(e).__name__}: {str(e)[:300]}. It will NOT restart by itself.")
+        bot.notify(
+            f"Bot CRASHED: {type(e).__name__}: {str(e)[:300]}. "
+            "If it runs as the systemd service it restarts in 30 s; if you started it by hand, start it again."
+        )
         code = 1
     finally:
         if tg:

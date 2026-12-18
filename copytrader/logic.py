@@ -146,15 +146,19 @@ def desired_positions(
         floor = min_usd * 1.02  # a little above, so rounding never drops it under the minimum
         for c, s in sorted(want.items(), key=lambda kv: -abs(kv[1]) * mids[kv[0]]):
             value = abs(s) * mids[c]
-            if value == 0 or value >= min_usd:
-                continue
             dec = (sz_decimals or {}).get(c, 8)
+            # Judge the size as it will be ordered, rounded down to the size step: a share just above
+            # the minimum can round to just below it, and would then not be copied at all.
+            if value == 0 or round_size(abs(s), dec) * mids[c] >= min_usd:
+                continue
             step = Decimal(1).scaleb(-dec)
             units = (Decimal(repr(floor / mids[c])) / step).to_integral_value(rounding=ROUND_UP)
             size = float(units * step)
             new_value = size * mids[c]
             if new_value > 2 * floor:
                 continue  # the coin's size step is too coarse: copying it would be far above the minimum
+            if max_coin_notional > 0 and new_value > max_coin_notional:
+                continue  # MAX_COIN_NOTIONAL_USD wins over copying everything
             if cap > 0 and total + new_value - value > cap:
                 continue  # leverage cap wins over copying everything
             want[c] = math.copysign(size, s)

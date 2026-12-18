@@ -786,3 +786,443 @@ def test_deposit_is_not_shown_as_profit(tmp_path):
     # the start point survives a restart
     again = CopyTrader(make_cfg(tmp_path), v, clock=lambda: t[0])
     assert again.state.start_equity == pytest.approx(484.91) and again.state.start_ms == NOW * 1000
+
+
+# ---------------- review fixes (max-effort review) ----------------
+
+
+def test_venue_rebuilds_exchange_for_new_listing_and_ioc_no_match_is_not_a_rejection(tmp_path, monkeypatch):
+    import types
+
+    from copytrader.bot import HyperliquidVenue
+
+    listed, built = {"BTC"}, []
+    reply = {"status": "ok", "response": {"data": {"statuses": [{"error": "Order could not immediately match against any resting orders. asset=0"}]}}}
+
+    class FakeExchange:  # like the SDK: the coin list is fixed when it is built
+        def __init__(self, wallet, base_url, account_address=None, timeout=None):
+            self.info = types.SimpleNamespace(name_to_coin={c: c for c in listed})
+            built.append(self)
+
+        def update_leverage(self, leverage, coin, is_cross):
+            self.info.name_to_coin[coin]  # KeyError for a coin it does not know, as in the SDK
+            return {"status": "ok"}
+
+        def order(self, coin, is_buy, sz, px, order_type, reduce_only=False):
+            self.info.name_to_coin[coin]
+            return reply
+
+    monkeypatch.setattr("hyperliquid.exchange.Exchange", FakeExchange)
+    venue = HyperliquidVenue(make_cfg(tmp_path))
+    assert venue.ioc_order("BTC", True, 0.001, 50_500, False) == 0.0  # no price inside the limit: not filled
+    listed.add("NEWCOIN")  # listed after the first order
+    venue.set_leverage("NEWCOIN", 3, True)
+    assert len(built) == 2
+    with pytest.raises(OrderRejected, match="not listed"):
+        venue.ioc_order("NOPE", True, 1.0, 1.0, False)
+    reply = {"status": "ok", "response": {"data": {"statuses": [{"error": "Insufficient margin to place order."}]}}}
+    with pytest.raises(OrderRejected, match="margin"):
+        venue.ioc_order("BTC", True, 0.001, 50_500, False)
+
+
+def test_rejected_increase_does_not_delay_the_close(tmp_path):
+    v = FakeVenue()
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0])
+    bot.start()
+    bot.step()
+    v.pos[TARGET] = {"BTC": 20.0}
+    t[0] += 10
+    bot.step()
+    real = v.ioc_order
+
+    def no_margin(coin, is_buy, size, px, reduce_only):
+        if not reduce_only:
+            raise OrderRejected("Insufficient margin to place order.")
+        return real(coin, is_buy, size, px, reduce_only)
+
+    v.ioc_order = no_margin
+    v.pos[TARGET] = {"BTC": 40.0}
+    t[0] += 10
+    bot.step()  # the increase is rejected: buying more BTC pauses for 60 s
+    v.pos[TARGET] = {}
+    t[0] += 10
+    bot.step()  # the close must not wait for that pause
+    assert "BTC" not in v.pos[ME]
+
+
+def test_old_back_off_does_not_carry_over_to_a_new_trade(tmp_path):
+    v = FakeVenue()
+    v.reject = "Insufficient margin to place order."
+    t = [NOW]
+    bot, inbox = live_bot(tmp_path, v, clock=lambda: t[0])
+    bot.start()
+    bot.step()
+    v.pos[TARGET] = {"BTC": 20.0}
+    for _ in range(4):  # rejected again and again: the pause grows
+        t[0] += 2_000
+        bot.step()
+    v.pos[TARGET] = {}
+    t[0] += 10
+    bot.step()
+    v.pos[TARGET] = {"BTC": 20.0}  # days later: a new trade
+    t[0] += 86_400
+    bot.step()
+    assert bot._cooldown[("BTC", False)][1] == 60  # starts from the first pause again
+    assert sum("REJECTED" in m for m in inbox.msgs) == 2  # and the user hears about it again
+
+
+def test_close_all_keeps_going_after_a_network_error(tmp_path):
+    import requests
+
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0, "ETH": 100.0}
+    bot, inbox = live_bot(tmp_path, v)
+    bot.start()
+    bot.step()
+    real, fails = v.ioc_order, {"BTC": 1}
+
+    def flaky(coin, *a):
+        if fails.get(coin):
+            fails[coin] -= 1
+            raise requests.ReadTimeout("slow")
+        return real(coin, *a)
+
+    v.ioc_order = flaky
+    bot.close_all_requested = True
+    bot.step()
+    assert v.pos[ME] == {} and bot.paused
+    assert any("all of the bot's positions are closed" in m for m in inbox.msgs)
+
+
+def test_stop_loss_retries_an_unfilled_close_with_a_wider_limit(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    cfg = make_cfg(tmp_path, stop_equity_usd=4_000)
+    bot = CopyTrader(cfg, v)
+    bot.start()
+    bot.step()
+    v.equity[ME] = 3_500
+    prices, real = [], v.ioc_order
+
+    def thin_book(coin, is_buy, size, px, reduce_only):
+        prices.append(px)
+        return 0.0 if len(prices) == 1 else real(coin, is_buy, size, px, reduce_only)
+
+    v.ioc_order = thin_book
+    bot.step()
+    with pytest.raises(SystemExit):
+        bot.step()
+    assert v.pos[ME] == {} and prices == [49_500.0, 49_000.0]  # 1% below the mid, then 2%
+
+
+def test_copies_are_closed_when_the_target_balance_reads_zero(tmp_path):
+    v = FakeVenue()
+    bot, _ = live_bot(tmp_path, v)
+    bot.start()
+    bot.step()
+    v.pos[TARGET] = {"BTC": 20.0}
+    bot.step()
+    v.pos[TARGET], v.equity[TARGET] = {}, 0.0  # liquidated, or closed and moved the money to Spot
+    bot.step()
+    assert "BTC" not in v.pos[ME]
+
+
+def test_zero_balance_reading_does_not_size_from_capital(tmp_path):
+    v = FakeVenue()
+    v.equity[ME] = 300.0
+    v.pos[TARGET] = {"BTC": 20.0}
+    bot, _ = live_bot(tmp_path, v, capital_usd=500.0)
+    bot.start()
+    bot.step()
+    held = v.pos[ME]["BTC"]
+    v.equity[ME] = 0.0
+    bot.step()
+    assert v.pos[ME]["BTC"] == held
+
+
+def test_restart_below_stop_closes_the_bots_positions(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    cfg = make_cfg(tmp_path, stop_equity_usd=4_000)
+    first = CopyTrader(cfg, v)
+    first.start()
+    first.step()
+    v.equity[ME] = 3_500  # fell while the bot was off
+    again = CopyTrader(cfg, v)
+    again.start()  # holds positions: no refusal, the stop-loss takes over
+    again.step()
+    with pytest.raises(SystemExit):
+        again.step()
+    assert v.pos[ME] == {} and State.load(cfg.state_file).stopped
+
+
+def test_leaves_your_own_position_alone_when_the_target_trades_it(tmp_path):
+    v = FakeVenue()
+    v.pos[ME] = {"SOL": 5.0}  # opened by hand
+    bot, inbox = live_bot(tmp_path, v)
+    bot.start()
+    bot.step()
+    v.pos[TARGET] = {"SOL": 1_000.0, "ETH": 100.0}
+    bot.step()
+    bot.step()
+    assert v.pos[ME]["SOL"] == 5.0 and v.pos[ME]["ETH"] == pytest.approx(0.6)
+    assert sum("you hold a position the bot did not open" in m for m in inbox.msgs) == 1
+    v.pos[TARGET] = {"ETH": 100.0}
+    bot.step()
+    assert v.pos[ME]["SOL"] == 5.0
+
+
+def test_share_just_above_the_minimum_is_still_copied():
+    target = {"ETH": Position("ETH", 1.0, 2, True)}
+    mids = {"ETH": 3_000.0}
+    ratio = 11.002 / 3_000  # $11.002, rounds down to $10.80 at ETH's 0.0001 step
+    want = desired_positions(target, ratio, mids, 1_000, 2.0, 0, {"ETH"}, set(), min_usd=11, sz_decimals={"ETH": 4})
+    orders = plan_orders(want, {}, {"ETH"}, mids, ASSETS, 11, 0.10)
+    assert len(orders) == 1 and orders[0].size * 3_000 >= 11
+
+
+def test_raising_to_the_minimum_respects_the_coin_cap():
+    target = {"ETH": Position("ETH", 1.0, 2, True)}
+    want = desired_positions(target, 5 / 3_000, {"ETH": 3_000.0}, 1_000, 2.0, 8.0, {"ETH"}, set(), min_usd=11, sz_decimals={"ETH": 4})
+    assert abs(want["ETH"]) * 3_000 <= 8.0
+
+
+def test_paused_notice_is_not_repeated_for_small_size_changes(tmp_path):
+    v = FakeVenue()
+    bot, inbox = live_bot(tmp_path, v)
+    bot.start()
+    bot.step()
+    bot.paused = True
+    v.pos[TARGET] = {"BTC": 20.0}
+    for i in range(5):
+        v.equity[TARGET] = 1_000_000.0 * (1 + 0.001 * i)  # the order size changes a little every check
+        bot.step()
+    assert sum("NOT sent" in m for m in inbox.msgs) == 1
+
+
+def test_pause_is_saved_when_the_bot_stops_before_the_next_check(tmp_path):
+    v = FakeVenue()
+    bot, _ = live_bot(tmp_path, v)
+    bot.start()
+    bot.start = lambda: None
+    steps, real_step = [], bot.step
+
+    def step():
+        steps.append(1)
+        real_step()
+        bot.paused = True  # /pause arrives right after a check
+
+    bot.step = step
+    bot._sleep = lambda seconds, stop_flag: None
+    bot.run(lambda: len(steps) >= 1)
+    assert State.load(tmp_path / "state.json").paused
+
+
+def test_long_outage_does_not_crash_the_loop(tmp_path):
+    bot = CopyTrader(make_cfg(tmp_path, poll_seconds=10.0), FakeVenue())
+    failures = [0]
+
+    def broken():
+        failures[0] += 1
+        raise ConnectionError("down")
+
+    bot.step = broken
+    bot._sleep = lambda seconds, stop_flag: None
+    bot.run(lambda: failures[0] >= 1_100)  # 2**1024 used to overflow a float here
+    assert failures[0] == 1_100
+
+
+def test_profit_is_hidden_until_deposits_are_known(tmp_path):
+    v = FakeVenue()
+    v.equity[ME] = 484.91
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0])
+
+    def ledger_down(address, start_ms):
+        raise ConnectionError("ledger down")
+
+    v.ledger = ledger_down
+    bot.start()
+    bot.step()
+    assert bot.snapshot["profit"] is None  # not known: shown as unknown, not as a number
+    del v.ledger
+    t[0] += 10
+    bot.step()
+    assert bot.snapshot["profit"] == pytest.approx(0)
+    v.ledger_rows = [_send(t[0] * 1000 + 500, OTHER, ME, 590.10)]
+    v.equity[ME] = 484.91 + 590.10
+    t[0] += 2
+    bot.step()
+    assert bot.snapshot["profit"] is None  # balance jumped, deposits not re-read yet: no wrong profit
+    t[0] += 4
+    bot.step()
+    assert bot.snapshot["profit"] == pytest.approx(0)  # re-read right after the jump, not 30 s later
+
+
+def test_expiry_warning_is_sent_once_when_several_thresholds_have_passed(tmp_path):
+    v = FakeVenue()
+    t = [NOW]
+    bot, inbox = live_bot(tmp_path, v, clock=lambda: t[0])
+    v.agent_list[0]["validUntil"] = (NOW + 0.9 * 86400) * 1000
+    bot.start()
+    for _ in range(3):
+        t[0] += 6 * 3600 + 1
+        bot.step()
+    assert sum("expires in" in m for m in inbox.msgs) == 1
+
+
+def test_target_open_message_says_when_a_coin_is_not_copied(tmp_path):
+    v = FakeVenue()
+    bot, inbox = live_bot(tmp_path, v, coins_block=frozenset({"BTC"}))
+    bot.start()
+    bot.step()
+    v.pos[TARGET] = {"BTC": 20.0}
+    bot.step()
+    text = "\n".join(inbox.msgs)
+    assert "Target OPENED BTC" in text and "Not copied" in text and "Your copy" not in text
+
+
+@pytest.mark.parametrize("content", [b"null", b"[]", b'{"owned": 5}', b"\xff\xfe{"])
+def test_state_file_of_the_wrong_shape_is_reported_as_damaged(tmp_path, content):
+    (tmp_path / "state.json").write_bytes(content)
+    with pytest.raises(SystemExit, match="damaged"):
+        State.load(tmp_path / "state.json")
+
+
+def test_telegram_ignores_commands_sent_while_the_bot_was_off(monkeypatch):
+    from copytrader import telegram as tgm
+
+    tg = tgm.Telegram("123:" + "x" * 35, "42")
+    now = tgm.time.time()
+    polls = []
+
+    def call(method, http_timeout=None, **p):
+        if method != "getUpdates":
+            return True
+        polls.append(p.get("offset"))
+        if p.get("offset") == -1:
+            raise tgm.TelegramError("Telegram unreachable at start")
+        tg._stop.set()
+        return [
+            {"update_id": 1, "message": {"chat": {"id": 42}, "date": int(now) - 3_600, "text": "/closeall confirm"}},
+            {"update_id": 2, "message": {"chat": {"id": 42}, "date": int(now), "text": "/status"}},
+        ]
+
+    monkeypatch.setattr(tg, "_call", call)
+    got = []
+    tg._poller(lambda text: got.append(text) or "ok")
+    assert got == ["/status"]
+    queued = [tg._outbox.get_nowait()[0] for _ in range(tg._outbox.qsize())]
+    assert any("sent while the bot was off" in m and "/closeall confirm" in m for m in queued)
+
+
+def test_telegram_setup_skips_messages_from_before_it_started(monkeypatch, capsys):
+    from copytrader import telegram as tgm
+
+    now = tgm.time.time()
+
+    def call(self, method, http_timeout=None, **p):
+        if method == "getMe":
+            return {"username": "mybot"}
+        if p.get("offset") == -1:
+            raise tgm.TelegramError("skip failed")
+        return [
+            {"update_id": 1, "message": {"chat": {"id": 999}, "date": int(now) - 3_600, "text": "/start", "from": {"first_name": "Stranger"}}},
+            {"update_id": 2, "message": {"chat": {"id": 42}, "date": int(now), "text": "hi", "from": {"first_name": "Me", "username": "me"}}},
+        ]
+
+    monkeypatch.setattr(tgm.Telegram, "_call", call)
+    assert tgm.find_chat_id("123:" + "x" * 35) == 42
+    assert "@me" in capsys.readouterr().out
+
+
+def test_telegram_message_is_sent_even_if_the_bot_never_started(monkeypatch):
+    from copytrader.telegram import Telegram
+
+    tg = Telegram("123:" + "x" * 35, "42")
+    calls = []
+    monkeypatch.setattr(tg, "_call", lambda method, http_timeout=None, **p: calls.append((method, p.get("text"))) or True)
+    tg.send("Bot could not start: state.json is damaged")
+    tg.stop()
+    assert calls == [("sendMessage", "Bot could not start: state.json is damaged")]
+
+
+def test_telegram_proxy_is_given_on_every_request(monkeypatch):
+    from copytrader.telegram import Telegram
+
+    proxy = "socks5://127.0.0.1:1080"
+    tg = Telegram("123:" + "x" * 35, "1", proxy=proxy)
+    seen = {}
+
+    class Reply:
+        def json(self):
+            return {"ok": True, "result": {"username": "mybot"}}
+
+    def post(url, **kw):
+        seen.update(kw)
+        return Reply()
+
+    monkeypatch.setattr(tg._session, "post", post)
+    assert tg.check() == "mybot" and seen["proxies"] == {"https": proxy, "http": proxy}
+
+
+def test_feed_reconnects_when_pings_go_unanswered_and_backs_off(monkeypatch):
+    from copytrader import feed
+
+    class QuietSocket:
+        def __init__(self):
+            self.sent = []
+
+        def send(self, text):
+            self.sent.append(text)
+
+        def settimeout(self, seconds):
+            pass
+
+        def recv(self):
+            raise feed.websocket.WebSocketTimeoutException("quiet")
+
+        def close(self):
+            pass
+
+    f = feed.FillFeed("wss://x/ws", TARGET, lambda: None)
+    sockets, waits = [], []
+
+    def connect(url, timeout):
+        if len(sockets) == 2:
+            f._stop.set()
+            raise ConnectionError("done")
+        sockets.append(QuietSocket())
+        return sockets[-1]
+
+    monkeypatch.setattr(feed.websocket, "create_connection", connect)
+    monkeypatch.setattr(f._stop, "wait", lambda seconds: waits.append(seconds) or f._stop.is_set())
+    f._run()
+    assert len(sockets) == 2 and sockets[0].sent[1:] == ['{"method": "ping"}']  # one ping, then reconnect
+    assert waits[:2] == [1.0, 2.0]  # short-lived connections do not reset the back-off
+
+
+def test_env_file_last_line_wins_and_quoted_values_may_have_comments(tmp_path, monkeypatch):
+    monkeypatch.setattr("os.environ", {})
+    env = tmp_path / ".env"
+    env.write_text(
+        f"TARGET_ADDRESS={TARGET}\nHL_ACCOUNT_ADDRESS={ME}\nHL_SECRET_KEY={'a' * 64}\nDRY_RUN=false\n"
+        'STATE_FILE="my state.json" # keep\nTELEGRAM_CHAT_ID=۰۴۲\nLOG_FILE=\nDRY_RUN=true\n'
+    )
+    env.chmod(0o600)
+    cfg, warnings = load_config(env)
+    assert cfg.dry_run  # the line added at the bottom wins
+    assert cfg.state_file == Path("my state.json") and cfg.log_file == Path("copytrader.log")
+    assert cfg.telegram_chat_id == "42"
+    assert any("DRY_RUN is set more than once" in w for w in warnings) and not any("a" * 64 in w for w in warnings)
+
+
+@pytest.mark.parametrize("line,name", [("STOP_EQUITY_USD=nan", "STOP_EQUITY_USD"), ("MAX_TOTAL_LEVERAGE=nan", "MAX_TOTAL_LEVERAGE"), ("MIN_ORDER_USD=inf", "MIN_ORDER_USD"), ("HL_NETWORK=test", "HL_NETWORK")])
+def test_settings_that_would_silently_misbehave_are_refused(tmp_path, monkeypatch, line, name):
+    monkeypatch.setattr("os.environ", {})
+    env = tmp_path / ".env"
+    env.write_text(f"TARGET_ADDRESS={TARGET}\nHL_ACCOUNT_ADDRESS={ME}\n{line}\n")
+    env.chmod(0o600)
+    with pytest.raises(ConfigError, match=name):
+        load_config(env)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import os
 import re
 import stat
@@ -18,13 +19,15 @@ class ConfigError(Exception):
 
 def load_dotenv(path: Path) -> list[str]:
     """Minimal .env reader: KEY=VALUE lines, # comments, optional quotes.
-    Real environment variables win over the file. Returns warnings."""
+    Real environment variables win over the file. In the file the LAST line for a key wins,
+    so a line added at the bottom (e.g. DRY_RUN=true) takes effect. Returns warnings."""
     warnings: list[str] = []
     if not path.exists():
         return warnings
     mode = path.stat().st_mode
     if mode & (stat.S_IRGRP | stat.S_IROTH):
         warnings.append(f"{path} is readable by other users; run: chmod 600 {path}")
+    values: dict[str, str] = {}
     for n, raw in enumerate(path.read_text().splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
@@ -35,10 +38,14 @@ def load_dotenv(path: Path) -> list[str]:
             raise ConfigError(f"{path}:{n}: expected KEY=VALUE")
         key, value = line.split("=", 1)
         key, value = key.strip(), value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "'\"":
-            value = value[1:-1]
+        if value[:1] in ("'", '"') and value.find(value[0], 1) > 0:
+            value = value[1 : value.find(value[0], 1)]  # anything after the closing quote is a comment
         elif " #" in value:
             value = value.split(" #", 1)[0].rstrip()
+        if key in values:
+            warnings.append(f"{path}:{n}: {key} is set more than once; this later line is used")
+        values[key] = value
+    for key, value in values.items():
         os.environ.setdefault(key, value)
     return warnings
 
@@ -60,6 +67,8 @@ def _float(name: str, default: float, lo: float | None = None, hi: float | None 
         x = default if v is None or v == "" else float(v)
     except ValueError:
         raise ConfigError(f"{name} must be a number, got {v!r}") from None
+    if not math.isfinite(x):  # nan passes every range check below and would switch the setting off
+        raise ConfigError(f"{name} must be a number, got {v!r}")
     if (lo is not None and x < lo) or (hi is not None and x > hi):
         raise ConfigError(f"{name}={x} is outside the allowed range [{lo}, {hi}]")
     return x
@@ -145,6 +154,11 @@ def load_config(env_file: Path) -> tuple[Config, list[str]]:
         raise ConfigError("TELEGRAM_BOT_TOKEN does not look like a token from @BotFather (digits:letters)")
     if tg_chat and not re.fullmatch(r"-?\d+", tg_chat):
         raise ConfigError("TELEGRAM_CHAT_ID must be a number (run: python -m copytrader --telegram-setup)")
+    if tg_chat:
+        tg_chat = str(int(tg_chat))  # Telegram sends plain ASCII ids: "0421..." or Persian digits would never match
+    network = os.environ.get("HL_NETWORK", "").strip().lower() or "mainnet"
+    if network not in ("mainnet", "testnet"):
+        raise ConfigError(f"HL_NETWORK must be mainnet or testnet, got {network!r}")
 
     if dry_run and not account and _float("COPY_CAPITAL_USD", 0.0, 0.0) <= 0:
         raise ConfigError("in dry run, set HL_ACCOUNT_ADDRESS or COPY_CAPITAL_USD so the bot knows your account size")
@@ -153,7 +167,7 @@ def load_config(env_file: Path) -> tuple[Config, list[str]]:
         secret_key=key,
         account_address=account,
         target_address=target,
-        testnet=os.environ.get("HL_NETWORK", "mainnet").strip().lower() == "testnet",
+        testnet=network == "testnet",
         dry_run=dry_run,
         multiplier=_float("COPY_MULTIPLIER", 1.0, 0.0, 10.0),
         capital_usd=_float("COPY_CAPITAL_USD", 0.0, 0.0),
@@ -169,8 +183,8 @@ def load_config(env_file: Path) -> tuple[Config, list[str]]:
         close_on_stop=_bool("CLOSE_ON_STOP", True),
         coins_allow=_coins("COINS_ALLOW"),
         coins_block=_coins("COINS_BLOCK"),
-        state_file=Path(os.environ.get("STATE_FILE", "state.json")),
-        log_file=Path(os.environ.get("LOG_FILE", "copytrader.log")),
+        state_file=Path(os.environ.get("STATE_FILE", "").strip() or "state.json"),
+        log_file=Path(os.environ.get("LOG_FILE", "").strip() or "copytrader.log"),
         telegram_token=tg_token,
         telegram_chat_id=tg_chat,
         telegram_proxy=os.environ.get("TELEGRAM_PROXY", "").strip(),
