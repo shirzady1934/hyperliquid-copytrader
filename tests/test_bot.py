@@ -84,6 +84,11 @@ class FakeVenue:
     def spot_usdc(self, address):
         return self.spot
 
+    mode = "default"
+
+    def abstraction(self, address):
+        return self.mode
+
     role = {"role": "user"}
 
     def user_role(self, address):
@@ -1277,3 +1282,36 @@ def test_status_shows_the_percentage_stop(tmp_path):
     bot, _ = live_bot(tmp_path, v, stop_loss_pct=0.25, stop_equity_usd=0.0)
     bot.start(); bot.step()
     assert "Stop-loss at: $806.25 (after losing 25% of what you put in)" in make_handler(bot)("/status")
+
+
+# ---------------- unified accounts ----------------
+
+
+def _unified(v, total, btc, lev=2):
+    """Unified account: accountValue is only the margin inside the position, USDC total is everything."""
+    v.mode = "unifiedAccount"
+    v.spot_usdc = lambda address: total if address == TARGET else 0.0
+    v.pos[TARGET] = {"BTC": btc} if btc else {}
+    v.equity[TARGET] = btc * v.mid["BTC"] / lev
+
+
+def test_unified_target_partial_sell_is_copied(tmp_path):
+    v = FakeVenue()
+    bot = CopyTrader(make_cfg(tmp_path, max_total_leverage=2.0), v)
+    _unified(v, 1_000_000.0, 40.0)  # all in: $2M of BTC at 2x
+    bot.start(); bot.step()
+    assert v.pos[ME]["BTC"] == pytest.approx(0.24, rel=1e-3)
+    _unified(v, 1_000_000.0, 22.4)  # sells 44%
+    bot.step()
+    assert v.pos[ME]["BTC"] == pytest.approx(0.24 * 0.56, rel=1e-3)
+    _unified(v, 1_000_000.0, 0)
+    bot.step()
+    assert "BTC" not in v.pos[ME]
+
+
+def test_unified_target_small_trade_stays_small(tmp_path):
+    v = FakeVenue()
+    bot = CopyTrader(make_cfg(tmp_path, target_include_spot=True), v)  # must not count Spot twice
+    _unified(v, 1_000_000.0, 2.0)  # $100k position on $1M
+    bot.start(); bot.step()
+    assert v.pos[ME]["BTC"] * 50_000 == pytest.approx(600, rel=1e-2)  # 10% of our 6000

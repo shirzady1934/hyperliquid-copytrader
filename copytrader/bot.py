@@ -31,6 +31,10 @@ ASSET_REFRESH_SECONDS = 3600
 AGENT_CHECK_SECONDS = 6 * 3600
 AGENT_WARN_DAYS = (14, 7, 3, 1)
 HEARTBEAT_SECONDS = 24 * 3600
+# In these account modes all USDC sits in one Spot balance, and the Perps "accountValue" is only the part
+# used by open positions, so it says nothing about how much money the trader has.
+UNIFIED_MODES = frozenset({"unifiedAccount", "portfolioMargin"})
+ACCOUNT_MODE_SECONDS = 300
 STOP_CONFIRMATIONS = 2  # equity must read below the stop this many cycles in a row
 STOP_CONFIRM_GAP = 5.0  # seconds: the live feed can make checks 1 s apart, too close to call two readings
 COOLDOWN_START, COOLDOWN_MAX = 60.0, 1800.0
@@ -51,6 +55,7 @@ class Venue(Protocol):
     def assets(self) -> dict[str, AssetInfo]: ...
     def user_state(self, address: str) -> dict[str, Any]: ...
     def spot_usdc(self, address: str) -> float: ...
+    def abstraction(self, address: str) -> str: ...
     def agents(self, address: str) -> list[dict[str, Any]]: ...
     def user_role(self, address: str) -> dict[str, Any]: ...
     def mids(self) -> dict[str, float]: ...
@@ -121,6 +126,13 @@ class HyperliquidVenue:
             if b.get("coin") == "USDC":
                 return float(b.get("total", 0))
         return 0.0
+
+    def abstraction(self, address: str) -> str:
+        """Account mode: "unifiedAccount", "portfolioMargin", "default" or "disabled"."""
+        r = self.info.post("/info", {"type": "userAbstraction", "user": address})
+        if not isinstance(r, str):
+            raise RuntimeError(f"unexpected account mode reply: {r!r}")
+        return r
 
     def agents(self, address: str) -> list[dict[str, Any]]:
         return self.info.extra_agents(address) or []
@@ -289,6 +301,8 @@ class CopyTrader:
         self._paused_plan: tuple = ()
         self._below_stop = 0
         self._below_stop_at = 0.0
+        self._target_mode = ""  # the target's account mode, re-read now and then
+        self._target_mode_at = 0.0
         self._cannot_size = False  # log 'cannot size trades' once, not every cycle
         # (coin, reduce_only) -> (until, last delay). Closing has its own pause, so a rejected open never delays a close.
         self._cooldown: dict[tuple[str, bool], tuple[float, float]] = {}
@@ -437,11 +451,7 @@ class CopyTrader:
         target_state = self.venue.user_state(cfg.target_address)
         mids = self.venue.mids()
         target = parse_positions(target_state)
-        target_equity = account_value(target_state)
-        if cfg.target_include_spot:
-            # Some traders keep most of their money as USDC in Spot. Counting only Perps would make
-            # them look far more leveraged than they are, and make our copies too big.
-            target_equity += self.venue.spot_usdc(cfg.target_address)
+        target_equity = self._target_equity(target_state, now)
         if any(c not in self.assets for c in target) and now - self._assets_at > 300:
             self._refresh_assets(force=True)  # the target trades a newly listed coin
 
@@ -603,6 +613,22 @@ class CopyTrader:
                     del self._cooldown[key]
                 if self._last_problem.get(c) != "yours":
                     self._last_problem.pop(c, None)
+
+    def _target_equity(self, target_state: dict[str, Any], now: float) -> float:
+        """All the money the target trades with, whatever their account mode."""
+        if not self._target_mode or now - self._target_mode_at > ACCOUNT_MODE_SECONDS:
+            mode = self.venue.abstraction(self.cfg.target_address)
+            if mode != self._target_mode:
+                log.info("target account mode: %s", mode)
+            self._target_mode, self._target_mode_at = mode, now
+        if self._target_mode in UNIFIED_MODES:
+            return self.venue.spot_usdc(self.cfg.target_address)  # already includes positions and their PnL
+        equity = account_value(target_state)
+        if self.cfg.target_include_spot:
+            # Some traders keep most of their money as USDC in Spot. Counting only Perps would make
+            # them look far more leveraged than they are, and make our copies too big.
+            equity += self.venue.spot_usdc(self.cfg.target_address)
+        return equity
 
     def _read_flows(self, now: float, equity: float) -> None:
         """Re-read deposits and withdrawals since the start (for profit and the percentage stop-loss)."""
