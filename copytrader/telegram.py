@@ -254,25 +254,45 @@ def _money(x: float) -> str:
     return f"{sign}${abs(x):,.2f}"
 
 
-def _pos_lines(rows: list[dict[str, Any]], show_pnl: bool) -> list[str]:
+def _price(x: float) -> str:
+    """$43,604.50 for big prices, $0.012345 for tiny ones."""
+    if x >= 1000:
+        return f"${x:,.2f}"
+    if x >= 1:
+        return f"${x:,.4f}".rstrip("0").rstrip(".")
+    return f"${x:.8f}".rstrip("0").rstrip(".")
+
+
+def _pos_lines(rows: list[dict[str, Any]], show_pnl: bool, not_copied: dict[str, str] | None = None) -> list[str]:
+    """Positions in plain words, one labelled line per detail. Direction is shown with arrows and
+    words, and profit with + / - signs, never by colour alone."""
     if not rows:
-        return ["  (none)"]
-    out = []
+        return ["None right now."]
+    out: list[str] = []
     for r in sorted(rows, key=lambda r: -abs(r["value"])):
-        side = "LONG" if r["size"] > 0 else "SHORT"
-        out.append(f"• {r['coin']} {side} {abs(r['size']):g} · ${abs(r['value']):,.2f} · {r['leverage']}x {r['mode']}")
-        detail = []
+        size = abs(r["size"])
+        long = r["size"] > 0
+        now = abs(r["value"]) / size if size else 0.0
+        out.append(f"{'⬆' if long else '⬇'} {r['coin']}: {'LONG (betting the price goes UP)' if long else 'SHORT (betting the price goes DOWN)'}")
+        out.append(f"   Amount: {size:,.6g} {r['coin']} = ${abs(r['value']):,.2f}")
         if r["entry"]:
-            detail.append(f"entry {r['entry']:g}")
+            out.append(f"   Bought at: {_price(r['entry'])} · Now: {_price(now)}")
+        mode = "only the money in this trade can be lost" if r["mode"] == "isolated" else "backed by the whole account"
+        out.append(f"   Leverage: {r['leverage']}x ({mode})")
         if show_pnl:
-            detail.append(f"PnL {_money(r['upnl'])}")
-        if detail:
-            out.append("   " + " · ".join(detail))
+            cost = r["entry"] * size
+            pct = f" ({r['upnl'] / cost * 100:+.1f}%)" if cost else ""
+            out.append(f"   Profit so far: {_money(r['upnl'])}{pct}{'' if r['upnl'] >= 0 else '  (a loss)'}")
+        if not_copied and r["coin"] in not_copied:
+            out.append(f"   ⏸ {not_copied[r['coin']]}")
+        out.append("")
     if len(rows) > 1:
-        total = f"  Total ${sum(abs(r['value']) for r in rows):,.2f}"
+        total = f"Total: {len(rows)} positions worth ${sum(abs(r['value']) for r in rows):,.2f}"
         if show_pnl:
-            total += f" · PnL {_money(sum(r['upnl'] for r in rows))}"
+            total += f" · profit so far {_money(sum(r['upnl'] for r in rows))}"
         out.append(total)
+    elif out and out[-1] == "":
+        out.pop()
     return out
 
 
@@ -337,8 +357,17 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
         if cmd == "/positions":
             if snap is None:
                 return "Starting up, no data yet. Try again in a few seconds."
+            skipped = {c: "Not copied: it was already open when the bot started. The bot copies this coin from the target's next new trade."
+                       for c in snap.get("ignored") or {}}
             return "\n".join(
-                ["📊 YOUR positions", *_pos_lines(snap["mine"], not snap["dry_run"]), "", "🎯 TARGET positions", *_pos_lines(snap["target"], True)]
+                [
+                    "📊 YOUR positions (opened by the bot)",
+                    *_pos_lines(snap["mine"], not snap["dry_run"]),
+                    "",
+                    "━━━━━━━━━━━━",
+                    "🎯 TARGET positions (the trader you copy)",
+                    *_pos_lines(snap["target"], True, skipped),
+                ]
             )
 
         if cmd == "/pause":

@@ -530,7 +530,8 @@ def test_telegram_commands(tmp_path):
     bot.step()
     st = h("/status")
     assert "RUNNING" in st and "LIVE" in st and "API wallet valid until" in st
-    assert "BTC LONG" in h("/positions")
+    pos = h("/positions")
+    assert "BTC: LONG (betting the price goes UP)" in pos and "Leverage: 2x" in pos and "Amount: 20 BTC" in pos
     assert "PAUSED" in h("/pause") and bot.paused
     assert "Already paused" in h("/pause")
     assert "RESUMED" in h("/resume@mybot") and not bot.paused
