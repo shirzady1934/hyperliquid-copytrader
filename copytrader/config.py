@@ -115,6 +115,9 @@ class Config:
     target_include_spot: bool = False
     live_feed: bool = True
     stop_loss_pct: float = 0.0
+    hold_hours: float = 0.0
+    max_margin_pct: float = 0.0
+    exchange_stop: bool = False
 
     @property
     def base_url(self) -> str:
@@ -193,5 +196,8 @@ def load_config(env_file: Path) -> tuple[Config, list[str]]:
         target_include_spot=_bool("TARGET_INCLUDE_SPOT", False),
         live_feed=_bool("LIVE_FEED", True),
         stop_loss_pct=_float("STOP_LOSS_PCT", 0.0, 0.0, 0.95),
+        hold_hours=_float("BALANCE_CHANGE_WAIT_HOURS", 24.0, 0.0, 720.0),
+        max_margin_pct=_float("MAX_MARGIN_PCT", 0.70, 0.0, 1.0),
+        exchange_stop=_bool("EXCHANGE_STOP", True),
     )
     return cfg, warnings

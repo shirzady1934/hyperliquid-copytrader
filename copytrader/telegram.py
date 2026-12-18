@@ -341,6 +341,10 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
                 how = f" (after losing {bot.cfg.stop_loss_pct:.0%} of what you put in)" if bot.cfg.stop_loss_pct > 0 and level != bot.cfg.stop_equity_usd else ""
                 lines.append(f"🛑 Stop-loss at: ${level:,.2f}{how}")
             lines += ["", f"🎯 Target: ${snap['target_equity']:,.0f} · {len(snap['target'])} position(s) · you copy {snap['ratio']:.6f}x"]
+            for c, px in sorted((snap.get("stops") or {}).items()):
+                lines.append(f"🛡 {c} backup stop on the exchange: {_price(px)} (works even if the bot is off)")
+            for c in sorted(snap.get("hold") or {}):
+                lines.append(f"✋ {c}: the target's balance changed without a trade, keeping your position for now")
             if snap["ignored"]:
                 lines.append("⏳ Waiting for target's next trade in: " + ", ".join(sorted(snap["ignored"])))
             vu = snap.get("agent_valid_until")

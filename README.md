@@ -22,6 +22,12 @@ can't leave you out of sync: the next check fixes it.
   (it tells you if the money is in Spot), and you're above the stop level.
 - **API wallet expiry:** checked every 6 hours. Telegram warns you 14, 7, 3 and 1 day(s) before it expires;
   `/status` shows the date.
+- **Copies trades, not deposits:** when the target only deposits or withdraws, the bot keeps your position for up to
+  `BALANCE_CHANGE_WAIT_HOURS` (24) instead of selling or buying. Their own sells and closes are copied at once.
+- **Backup stop on the exchange:** `EXCHANGE_STOP=true` keeps a reduce-only stop order on Hyperliquid just past the
+  stop-loss, so it works even if the bot or server is down. A fast market can still fill it at a worse price.
+- **Margin cap:** at most `MAX_MARGIN_PCT` (70%) of your balance is used as margin, whatever leverage the target uses.
+- **No buying back:** after a stop, a liquidation, a close by hand or Close all, it waits for the target's next new trade.
 - **Leverage caps:** total exposure ≤ `MAX_TOTAL_LEVERAGE` × your equity; per-coin leverage is the target's,
   capped at `MAX_COIN_LEVERAGE`.
 - **Account stop-loss:** if equity reads below the stop level (`STOP_LOSS_PCT` below the money you put in, deposits and

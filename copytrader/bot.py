@@ -21,6 +21,8 @@ from .logic import (
     desired_positions,
     net_perp_flows,
     plan_orders,
+    round_price,
+    round_size,
     slippage_price,
 )
 
@@ -36,6 +38,16 @@ HEARTBEAT_SECONDS = 24 * 3600
 UNIFIED_MODES = frozenset({"unifiedAccount", "portfolioMargin"})
 ACCOUNT_MODE_SECONDS = 300
 STOP_CONFIRMATIONS = 2  # equity must read below the stop this many cycles in a row
+CONFIRM_PAUSE = 1.0  # seconds before re-reading the target when a position we copy seems to be gone
+EQUITY_DROP = 0.5  # the target's balance fell below this fraction of the last one: wait for a second reading
+SIZE_MOVED = 0.002  # the target's position changed by more than this fraction: they traded it
+HOLD_NOTICE_SECONDS = 60.0
+VANISHED_SECONDS = 10.0  # our copy must be gone this long before we believe it
+STOP_BEYOND = 0.01  # the stop order on the exchange sits this far past the bot's own stop, as a backup
+STOP_LIQ_GAP = 0.03  # ... but always this far before the liquidation price
+STOP_PX_TOLERANCE = 0.005
+STOP_VERIFY_SECONDS = 300.0
+STOP_RETRY_SECONDS = 60.0
 STOP_CONFIRM_GAP = 5.0  # seconds: the live feed can make checks 1 s apart, too close to call two readings
 COOLDOWN_START, COOLDOWN_MAX = 60.0, 1800.0
 FLOWS_REFRESH_SECONDS = 30  # how often deposits/withdrawals are re-read for the profit figure
@@ -62,6 +74,9 @@ class Venue(Protocol):
     def ledger(self, address: str, start_ms: int) -> list[dict[str, Any]]: ...
     def set_leverage(self, coin: str, leverage: int, is_cross: bool) -> None: ...
     def ioc_order(self, coin: str, is_buy: bool, size: float, limit_px: float, reduce_only: bool) -> float: ...
+    def stop_order(self, coin: str, is_buy: bool, size: float, trigger_px: float, limit_px: float) -> int: ...
+    def cancel_order(self, coin: str, oid: int) -> None: ...
+    def open_order_ids(self, address: str) -> set[int]: ...
 
 
 class OrderRejected(Exception):
@@ -176,6 +191,23 @@ class HyperliquidVenue:
                 filled += float(s["filled"]["totalSz"])
         return filled
 
+    def stop_order(self, coin: str, is_buy: bool, size: float, trigger_px: float, limit_px: float) -> int:
+        """Reduce-only stop-market order that waits on the exchange. Returns its order id."""
+        kind = {"trigger": {"triggerPx": trigger_px, "isMarket": True, "tpsl": "sl"}}
+        r = self._exchange_for(coin).order(coin, is_buy, size, limit_px, kind, reduce_only=True)
+        if not isinstance(r, dict) or r.get("status") != "ok":
+            raise OrderRejected(str(r.get("response", r) if isinstance(r, dict) else r))
+        s = r["response"]["data"]["statuses"][0]
+        if isinstance(s, dict) and "resting" in s:
+            return int(s["resting"]["oid"])
+        raise OrderRejected(str(s.get("error", s) if isinstance(s, dict) else s))
+
+    def cancel_order(self, coin: str, oid: int) -> None:
+        self._exchange_for(coin).cancel(coin, oid)  # "already gone" is an error status, not an exception: fine
+
+    def open_order_ids(self, address: str) -> set[int]:
+        return {int(o["oid"]) for o in self.info.frontend_open_orders(address)}
+
 
 def _short(addr: str) -> str:
     return f"{addr[:6]}…{addr[-4:]}" if len(addr) > 12 else addr
@@ -230,6 +262,10 @@ class State:
     paused: bool = False
     start_ms: float = 0.0  # when this account was first copied; profit is counted from here
     start_equity: float = 0.0
+    ref: dict[str, float] = field(default_factory=dict)  # coin -> target's size when our copy last matched it
+    ref_multiplier: float = 0.0  # COPY_MULTIPLIER the refs belong to
+    hold: dict[str, float] = field(default_factory=dict)  # coin -> when we began waiting after a balance change
+    stops: dict[str, dict[str, float]] = field(default_factory=dict)  # coin -> our stop order on the exchange
 
     @classmethod
     def load(cls, path: Path) -> State:
@@ -247,8 +283,12 @@ class State:
                 bool(d.get("paused")),
                 float(d.get("start_ms") or 0.0),
                 float(d.get("start_equity") or 0.0),
+                {str(c): float(v) for c, v in dict(d.get("ref") or {}).items()},
+                float(d.get("ref_multiplier") or 0.0),
+                {str(c): float(v) for c, v in dict(d.get("hold") or {}).items()},
+                {str(c): {"oid": int(v["oid"]), "px": float(v["px"]), "size": float(v["size"])} for c, v in dict(d.get("stops") or {}).items()},
             )
-        except (ValueError, TypeError) as e:  # bad JSON or UTF-8 (both ValueErrors), or values of the wrong type
+        except (ValueError, TypeError, KeyError) as e:  # bad JSON or UTF-8 (both ValueErrors), or values of the wrong type
             raise SystemExit(f"{path} is damaged ({e}). Check your positions in the app, then delete {path} to start fresh.") from None
 
     def save(self, path: Path) -> None:
@@ -261,6 +301,10 @@ class State:
             "paused": self.paused,
             "start_ms": self.start_ms,
             "start_equity": self.start_equity,
+            "ref": self.ref,
+            "ref_multiplier": self.ref_multiplier,
+            "hold": self.hold,
+            "stops": self.stops,
         }
         tmp.write_text(json.dumps(data, indent=2))
         os.replace(tmp, path)
@@ -303,6 +347,14 @@ class CopyTrader:
         self._below_stop_at = 0.0
         self._target_mode = ""  # the target's account mode, re-read now and then
         self._target_mode_at = 0.0
+        self._my_mode = ""
+        self._my_mode_at = 0.0
+        self._last_target_equity = 0.0  # last reading we trusted
+        self._low_target_at: float | None = None
+        self._missing: dict[str, float] = {}  # coin -> since when our copy is gone although we did not close it
+        self._hold_told: set[str] = set()
+        self._stops_checked_at = 0.0
+        self._stop_retry_at: dict[str, float] = {}
         self._cannot_size = False  # log 'cannot size trades' once, not every cycle
         # (coin, reduce_only) -> (until, last delay). Closing has its own pause, so a rejected open never delays a close.
         self._cooldown: dict[tuple[str, bool], tuple[float, float]] = {}
@@ -360,7 +412,7 @@ class CopyTrader:
 
         if not cfg.dry_run:
             self._check_agent(at_start=True)
-            equity = account_value(self.venue.user_state(cfg.account_address))
+            equity = self._my_equity(self.venue.user_state(cfg.account_address), self.clock())
             if equity <= 0:
                 spot = self.venue.spot_usdc(cfg.account_address)
                 hint = (
@@ -451,6 +503,12 @@ class CopyTrader:
         target_state = self.venue.user_state(cfg.target_address)
         mids = self.venue.mids()
         target = parse_positions(target_state)
+        before = self._prev_target
+        if any(c not in target and (before is None or c in before) for c in self.state.owned - set(self.state.ignored)):
+            # Closing is final, so one empty or half answer from the exchange must not trigger it: ask again.
+            time.sleep(CONFIRM_PAUSE)
+            target_state = self.venue.user_state(cfg.target_address)
+            target = parse_positions(target_state)
         target_equity = self._target_equity(target_state, now)
         if any(c not in self.assets for c in target) and now - self._assets_at > 300:
             self._refresh_assets(force=True)  # the target trades a newly listed coin
@@ -464,7 +522,7 @@ class CopyTrader:
         else:
             my_state = self.venue.user_state(cfg.account_address)
             mine = parse_positions(my_state)
-            real_equity = account_value(my_state)
+            real_equity = self._my_equity(my_state, now)
         if not self.state.start_ms and real_equity > 0:
             self.state.start_ms, self.state.start_equity = now * 1000, real_equity
             self._save()
@@ -475,9 +533,25 @@ class CopyTrader:
             self.close_all_requested = False
             self.paused = self.state.paused = True
             self._save()
+            closing = self.state.owned & set(mine)
             self._close_owned(mine, mids, "close-all command")
             self._report_leftovers("close-all")
-            self.notify("PAUSED. Send /resume to copy again.")
+            # You wanted out: /resume must not buy the same trades back.
+            waiting = sorted(c for c in closing if c in target)
+            for c in waiting:
+                self.state.ignored[c] = _side(target[c].size)
+            for c in closing:
+                self._forget_sync(c)
+            if not cfg.dry_run:
+                try:
+                    left_state = self.venue.user_state(cfg.account_address)
+                    self.state.owned &= set(parse_positions(left_state))
+                    self._sync_stops(left_state, mids, real_equity, now)
+                except Exception as e:
+                    log.warning("after close-all: could not re-read the account (%s)", type(e).__name__)
+            self._save()
+            note = f" It will not reopen {', '.join(waiting)}: it waits for the target's next new trade there." if waiting else ""
+            self.notify("PAUSED. Send /resume to copy again." + note)
             return []
 
         level = self.stop_level()
@@ -502,6 +576,8 @@ class CopyTrader:
                 del self.state.ignored[coin]
                 log.info("%s: target %s its old position, copying this coin from now on", coin, "closed" if p is None else "flipped")
                 self._save()
+
+        unsure = self._check_vanished(target, mine) if not cfg.dry_run else set()
 
         # A $0 reading must not size trades from COPY_CAPITAL_USD instead of the real balance.
         equity = min(cfg.capital_usd, real_equity) if cfg.capital_usd > 0 else real_equity
@@ -531,6 +607,11 @@ class CopyTrader:
             if not self._cannot_size:
                 self._cannot_size = True
                 log.warning("cannot size trades: my equity %.2f, target equity %.2f (logged once until it changes)", equity, target_equity)
+        orders = [o for o in orders if o.coin not in unsure]
+        orders = self._guard_low_target(orders, target_equity, now)
+        if not cfg.dry_run:
+            orders = self._cap_margin(orders, target, mine, my_state, mids, real_equity)
+        orders = self._hold_balance_changes(orders, want, target, mine, mids, equity, now)
         self._forget_old_trades(target)
         self._report_target_changes(target, mids, ratio, want, tradable, yours)
         for c in sorted((yours & set(target) & tradable) - set(self.state.ignored)):
@@ -560,6 +641,8 @@ class CopyTrader:
             ],
             "target": position_rows(target_state),
             "ignored": dict(self.state.ignored),
+            "hold": dict(self.state.hold),
+            "stops": {c: s["px"] for c, s in self.state.stops.items()},
             "agent_valid_until": self.agent_valid_until,
             "cooldown": {c: until - now for (c, _ro), (until, _) in self._cooldown.items() if until > now},
         }
@@ -577,6 +660,7 @@ class CopyTrader:
                 lines = [self._describe(o, mids[o.coin]) for o in orders]
                 self.notify("PAUSED, so these orders were NOT sent:\n" + "\n".join(lines))
             self._paused_plan = plan
+            self._sync_stops(my_state, mids, real_equity, now)  # paused or not, open positions stay protected
             return []
         self._paused_plan = ()
 
@@ -585,17 +669,28 @@ class CopyTrader:
             until, _ = self._cooldown.get((o.coin, o.reduce_only), (0.0, 0.0))
             if until > now:
                 continue  # rejected recently: wait before trying this again
-            self._execute(o, target.get(o.coin), mine.get(o.coin), mids[o.coin])
+            done = self._execute(o, target.get(o.coin), mine.get(o.coin), mids[o.coin])
             sent.append(o)
+            if done:
+                if o.coin in target and o.reason in ("open", "increase", "reduce"):
+                    self.state.ref[o.coin] = target[o.coin].size
+                    self._end_hold(o.coin)
+                else:
+                    self._forget_sync(o.coin)
+                self._save()
 
         # Forget coins we no longer hold and no longer want.
         if not cfg.dry_run and sent:
-            mine = parse_positions(self.venue.user_state(cfg.account_address))
+            my_state = self.venue.user_state(cfg.account_address)
+            mine = parse_positions(my_state)
         held = set(self.sim) if cfg.dry_run else set(mine)
         gone = {c for c in self.state.owned if c not in held and c not in want}
         if gone:
             self.state.owned -= gone
+            for c in gone:
+                self._forget_sync(c)
             self._save()
+        self._sync_stops(my_state, mids, real_equity, now)
         return sent
 
     # ---- actions -----------------------------------------------------------
@@ -630,14 +725,221 @@ class CopyTrader:
             equity += self.venue.spot_usdc(self.cfg.target_address)
         return equity
 
+    def _my_equity(self, my_state: dict[str, Any], now: float) -> float:
+        """Our own balance, also right if this account is ever switched to unified mode."""
+        if not self._my_mode or now - self._my_mode_at > ACCOUNT_MODE_SECONDS:
+            mode = self.venue.abstraction(self.cfg.account_address)
+            if self._my_mode and mode != self._my_mode:
+                self.notify(f"Your Hyperliquid account mode changed from {self._my_mode} to {mode}. The bot adapts, but check that Status shows the right balance.")
+            self._my_mode, self._my_mode_at = mode, now
+        return self.venue.spot_usdc(self.cfg.account_address) if self._my_mode in UNIFIED_MODES else account_value(my_state)
+
+    def _open_leverage(self, coin: str, tpos: Position) -> int:
+        return max(1, min(math.ceil(tpos.leverage * max(self.cfg.multiplier, 1.0)), self.cfg.max_coin_leverage, self.assets[coin].max_leverage))
+
+    # ---- guards: cases where doing nothing is safer than trading ---------------
+
+    def _end_hold(self, coin: str) -> None:
+        self.state.hold.pop(coin, None)
+        self._hold_told.discard(coin)
+
+    def _forget_sync(self, coin: str) -> None:
+        self.state.ref.pop(coin, None)
+        self._end_hold(coin)
+
+    def _check_vanished(self, target: dict[str, Position], mine: dict[str, Position]) -> set[str]:
+        """Our copy is gone although the bot did not close it: the stop order on the exchange fired, it was
+        liquidated, or you closed it by hand. Buying it back would repeat the loss, so wait for a new trade.
+        Returns coins we are not sure about yet (no orders for them)."""
+        unsure = set()
+        for c, ref in list(self.state.ref.items()):
+            t = target.get(c)
+            if c in mine or t is None or (t.size > 0) != (ref > 0):
+                self._missing.pop(c, None)
+                continue
+            unsure.add(c)
+            if self.clock() - self._missing.setdefault(c, self.clock()) < VANISHED_SECONDS:
+                continue  # right after a fill the account can be read a moment too early
+            self._missing.pop(c)
+            self._forget_sync(c)
+            self.state.owned.discard(c)
+            self.state.ignored[c] = _side(t.size)
+            self._save()
+            text = (f"{c}: your copy was closed, but not by the bot (stop order, liquidation, or closed by hand). "
+                    f"The target still holds theirs. The bot will NOT reopen it; it waits for the target's next new {c} trade.")
+            log.warning(text)
+            self.notify(text)
+        return unsure
+
+    def _guard_low_target(self, orders: list[Order], target_equity: float, now: float) -> list[Order]:
+        """A sudden far lower target balance makes every copy bigger. Believe it only on a second reading."""
+        last = self._last_target_equity
+        if last > 0 and target_equity < EQUITY_DROP * last:
+            if self._low_target_at is None:
+                self._low_target_at = now
+            if now - self._low_target_at < STOP_CONFIRM_GAP:
+                return [o for o in orders if o.reduce_only]
+        self._last_target_equity, self._low_target_at = target_equity, None
+        return orders
+
+    def _cap_margin(
+        self, orders: list[Order], target: dict[str, Position], mine: dict[str, Position],
+        my_state: dict[str, Any], mids: dict[str, float], equity: float,
+    ) -> list[Order]:
+        """Never put more than MAX_MARGIN_PCT of the balance into positions, whatever leverage the target uses."""
+        if self.cfg.max_margin_pct <= 0:
+            return orders
+        budget = self.cfg.max_margin_pct * equity - float((my_state.get("marginSummary") or {}).get("totalMarginUsed") or 0)
+        out: list[Order] = []
+        for o in orders:
+            px, pos = mids[o.coin], mine.get(o.coin)
+            if o.reduce_only:
+                if pos is not None:
+                    budget += o.size * px / max(pos.leverage, 1)
+                out.append(o)
+                continue
+            lev = self._open_leverage(o.coin, target[o.coin]) if o.reason == "open" or pos is None else max(pos.leverage, 1)
+            size = min(o.size, round_size(max(budget, 0.0) * lev / px, self.assets[o.coin].sz_decimals))
+            if size < o.size:
+                text = f"{o.coin}: the target uses more than your limit allows. Copy kept smaller, so at most {self.cfg.max_margin_pct:.0%} of your balance is in use."
+                if self._last_problem.get(o.coin) != "margin-cap":
+                    log.info(text)
+                self._problem(o.coin, "margin-cap", text)
+            if size * px < self.cfg.min_order_usd:
+                continue
+            budget -= size * px / lev
+            out.append(Order(o.coin, o.is_buy, size, o.reduce_only, o.reason))
+        return out
+
+    def _hold_balance_changes(
+        self, orders: list[Order], want: dict[str, float], target: dict[str, Position],
+        mine: dict[str, Position], mids: dict[str, float], equity: float, now: float,
+    ) -> list[Order]:
+        """Copy the target's TRADES at once, but not their deposits and withdrawals: those change what share of
+        their money a position is, without them trading. Wait BALANCE_CHANGE_WAIT_HOURS before following."""
+        st = self.state
+        saved = (dict(st.ref), dict(st.hold), st.ref_multiplier)
+        if st.ref_multiplier != self.cfg.multiplier:  # you changed the copy size: apply it now
+            st.ref.clear()
+            st.hold.clear()
+            st.ref_multiplier = self.cfg.multiplier
+        planned = {o.coin for o in orders}
+        for c in set(want) & set(mine) & st.owned - planned:
+            if c in target:
+                st.ref[c] = target[c].size  # in step with the target
+                self._end_hold(c)
+        out: list[Order] = []
+        exposure = sum(abs(mine[c].size) * mids.get(c, 0.0) for c in mine if c in st.owned)
+        too_big = exposure > self.cfg.max_total_leverage * equity * (1 + self.cfg.rebalance_threshold)
+        for o in orders:
+            ref, t = st.ref.get(o.coin), target.get(o.coin)
+            if self.cfg.hold_hours <= 0 or o.reason not in ("increase", "reduce") or ref is None or t is None:
+                out.append(o)
+                continue
+            moved = abs(t.size) / abs(ref) - 1
+            grew = o.reason == "increase"
+            if (moved > SIZE_MOVED if grew else moved < -SIZE_MOVED) or (not grew and too_big):
+                self._end_hold(o.coin)
+                out.append(o)
+                continue
+            if abs(moved) > SIZE_MOVED:
+                st.ref[o.coin] = t.size  # they traded the other way: measure their next trade from here
+            since = st.hold.setdefault(o.coin, now)
+            if now - since >= self.cfg.hold_hours * 3600:
+                out.append(o)
+                continue
+            if now - since >= HOLD_NOTICE_SECONDS and o.coin not in self._hold_told:
+                self._hold_told.add(o.coin)
+                what = "took money out (or their balance fell)" if grew else "added money (or their balance grew)"
+                text = (f"{o.coin}: the target {what} without trading. NOT {'buying' if grew else 'selling'} for now: "
+                        f"keeping your position until they trade, or for {self.cfg.hold_hours:g} hours.")
+                log.info(text)
+                self.notify(text)
+        if saved != (st.ref, st.hold, st.ref_multiplier):
+            self._save()
+        return out
+
+    # ---- stop orders on the exchange (work even if this server is down) ----------
+
+    def _stop_prices(self, my_state: dict[str, Any], mids: dict[str, float], equity: float) -> dict[str, tuple[float, float, bool]]:
+        """coin -> (trigger price, size, is_buy) at which all copies together reach just past the stop-loss."""
+        level = self.stop_level()
+        rows = [ap["position"] for ap in my_state.get("assetPositions", []) if float(ap["position"]["szi"]) != 0]
+        rows = [p for p in rows if p["coin"] in self.state.owned and p["coin"] in mids and p["coin"] in self.assets]
+        total = sum(abs(float(p["szi"])) * mids[p["coin"]] for p in rows)
+        if not level or equity <= level or total <= 0:
+            return {}
+        move = (equity - level) / total + STOP_BEYOND  # fall (or rise, for a short) in price that gets there
+        out = {}
+        for p in rows:
+            c, size, px = p["coin"], float(p["szi"]), mids[p["coin"]]
+            liq = float(p.get("liquidationPx") or 0)
+            if size > 0:
+                trig = max(px * (1 - move), liq * (1 + STOP_LIQ_GAP))
+                ok = 0 < trig < px
+            else:
+                trig = min(px * (1 + move), liq * (1 - STOP_LIQ_GAP)) if liq > 0 else px * (1 + move)
+                ok = trig > px
+            if ok:
+                out[c] = (round_price(trig, self.assets[c].sz_decimals), abs(size), size < 0)
+        return out
+
+    def _sync_stops(self, my_state: dict[str, Any], mids: dict[str, float], equity: float, now: float) -> None:
+        """Keep one reduce-only stop order per copy on the exchange. Never raises: trading must go on."""
+        if not self.cfg.exchange_stop or self.cfg.dry_run or self.plan_only:
+            return
+        try:
+            stops = self.state.stops
+            held = {c for c in parse_positions(my_state) if c in self.state.owned}
+            for c in [c for c in stops if c not in held]:
+                self.venue.cancel_order(c, int(stops[c]["oid"]))
+                del stops[c]
+                self._save()
+            if not held or self._flows_stale(equity):
+                return  # a deposit or withdrawal is not read yet: the level would be wrong
+            if stops and now - self._stops_checked_at > STOP_VERIFY_SECONDS:
+                live = self.venue.open_order_ids(self.cfg.account_address)
+                self._stops_checked_at = now
+                for c in [c for c in stops if int(stops[c]["oid"]) not in live]:
+                    log.warning("%s: the stop order on the exchange is gone, placing it again", c)
+                    del stops[c]
+            for c, (px, size, is_buy) in self._stop_prices(my_state, mids, equity).items():
+                old = stops.get(c)
+                if old and old["size"] == size and abs(old["px"] / px - 1) <= STOP_PX_TOLERANCE:
+                    continue
+                if now < self._stop_retry_at.get(c, 0.0):
+                    continue
+                limit = slippage_price(px, is_buy, MAX_CLOSE_SLIPPAGE, self.assets[c].sz_decimals)
+                try:
+                    oid = self.venue.stop_order(c, is_buy, size, px, limit)
+                except OrderRejected as e:
+                    self._stop_retry_at[c] = now + STOP_RETRY_SECONDS
+                    log.warning("%s: stop order refused: %s", c, e)
+                    self._problem("stop:" + c, str(e), f"{c}: could not place the backup stop order on the exchange ({e}). The bot's own stop-loss still works while it runs.")
+                    continue
+                stops[c] = {"oid": oid, "px": px, "size": size}
+                self._last_problem.pop("stop:" + c, None)
+                self._save()
+                log.info("%s: stop order on the exchange: %s %g if the price reaches %g", c, "BUY" if is_buy else "SELL", size, px)
+                if old:
+                    self.venue.cancel_order(c, int(old["oid"]))
+        except Exception as e:
+            log.warning("could not update stop orders (%s: %s); trying again on the next check", type(e).__name__, e)
+
     def _read_flows(self, now: float, equity: float) -> None:
         """Re-read deposits and withdrawals since the start (for profit and the percentage stop-loss)."""
         cfg = self.cfg
         if not (cfg.account_address and self.state.start_ms):
             return
         try:
+            old, known = self._flows, self._flows_at > 0
             self._flows = net_perp_flows(self.venue.ledger(cfg.account_address, int(self.state.start_ms)), cfg.account_address, self.state.start_ms)
             self._flows_at, self._flows_equity = now, equity
+            if known and abs(self._flows - old) > max(1.0, FLOWS_JUMP * abs(equity)):
+                # YOUR deposit or withdrawal: match your new balance now, do not wait as for the target's.
+                self.state.ref.clear()
+                self.state.hold.clear()
+                self._hold_told.clear()
         except Exception as e:  # only profit and the stop level depend on it: never stop trading for this
             self._flows_equity = None  # not known until the next good read: show no profit rather than a wrong one
             log.debug("could not read deposits/withdrawals: %s", e)
@@ -749,7 +1051,8 @@ class CopyTrader:
             self._last_problem[coin] = key
             self.notify(text)
 
-    def _execute(self, o: Order, tpos: Position | None, mpos: Position | None, mid: float, slippage: float | None = None) -> None:
+    def _execute(self, o: Order, tpos: Position | None, mpos: Position | None, mid: float, slippage: float | None = None) -> bool:
+        """Send one order. True when it filled completely."""
         a = self.assets[o.coin]
         slip = self.cfg.slippage if slippage is None else slippage
         px = slippage_price(mid, o.is_buy, slip, a.sz_decimals)
@@ -767,13 +1070,13 @@ class CopyTrader:
                 lev = tpos.leverage if tpos else 1
                 self.sim[o.coin] = Position(o.coin, round(new, a.sz_decimals), lev, tpos.is_cross if tpos else True)
             self.state.owned.add(o.coin)
-            return
+            return True
 
         try:
             if not o.reduce_only and o.reason == "open" and tpos is not None:
                 # With COPY_MULTIPLIER > 1 our position is bigger relative to equity than the target's,
                 # so its leverage must grow with it or the order is rejected for margin.
-                lev = max(1, min(math.ceil(tpos.leverage * max(self.cfg.multiplier, 1.0)), self.cfg.max_coin_leverage, a.max_leverage))
+                lev = self._open_leverage(o.coin, tpos)
                 self.venue.set_leverage(o.coin, lev, tpos.is_cross)
             if not o.reduce_only:
                 self.state.owned.add(o.coin)
@@ -792,20 +1095,21 @@ class CopyTrader:
                 hint = "\nNot enough free margin. Lower MAX_TOTAL_LEVERAGE or raise MAX_COIN_LEVERAGE."
             log.error("REJECTED %s: %s (retry in %.0fs)", desc, reason, delay)
             self._problem(o.coin, "rejected:" + reason, f"REJECTED: {short}\nReason: {reason}{hint}\nRetrying with growing pauses (up to {COOLDOWN_MAX / 60:.0f} min); you are told again only if the reason changes.")
-            return
+            return False
 
         if filled <= 0:
             log.warning("NOT FILLED %s: no price within %.2f%% of the mid, will retry next cycle", desc, slip * 100)
             self._problem(o.coin, "not-filled", f"NOT FILLED: {short}. No price within {slip:.1%} of the market; retrying every cycle.")
-            return
+            return False
         self._cooldown.pop((o.coin, o.reduce_only), None)
         self._last_problem.pop(o.coin, None)
         if filled < o.size:
             log.info("PARTIAL %s: filled %g, rest next cycle", desc, filled)
             self.notify(f"PARTLY FILLED: {short}, got {filled:g}. Rest next cycle.")
-        else:
-            log.info("FILLED %s", desc)
-            self.notify(f"FILLED: {short}")
+            return False
+        log.info("FILLED %s", desc)
+        self.notify(f"FILLED: {short}")
+        return True
 
     def _emergency_stop(self, equity: float, mine: dict[str, Position], mids: dict[str, float]) -> None:
         level = self.stop_level() or 0.0
@@ -817,6 +1121,10 @@ class CopyTrader:
         if self.cfg.close_on_stop:
             self._close_owned(mine, mids, "emergency stop")
             self._report_leftovers("STOP-LOSS")
+            try:
+                self._sync_stops(self.venue.user_state(self.cfg.account_address), mids, equity, self.clock())
+            except Exception as e:
+                log.warning("stop-loss: could not tidy up stop orders (%s)", type(e).__name__)
         self.state.stopped = True
         self._save()
         raise SystemExit(2)
