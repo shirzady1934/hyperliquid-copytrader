@@ -1,0 +1,11 @@
+# secrets: never commit
+.env
+.env.*
+!.env.example
+# runtime
+state.json*
+*.log*
+# python
+.venv/
+__pycache__/
+.pytest_cache/

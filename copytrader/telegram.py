@@ -1,0 +1,362 @@
+"""Telegram: push notifications and a few commands to check on the bot from your phone.
+
+Only messages from TELEGRAM_CHAT_ID are obeyed; everyone else is ignored.
+"""
+
+from __future__ import annotations
+
+import logging
+import queue
+import re
+import threading
+import time
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Callable
+
+import requests
+
+if TYPE_CHECKING:
+    from .bot import CopyTrader
+
+log = logging.getLogger("copytrader.telegram")
+
+MAX_LEN = 4000  # Telegram's limit is 4096 characters
+
+HELP = """Use the buttons at the bottom of the chat:
+💰 Status - balance, profit, running or paused
+📊 Positions - your positions and the target's, with PnL
+⏸ Pause - stop placing new orders (still watches the target)
+▶️ Resume - start copying again
+🛑 Close all - close the bot's positions and pause (asks first)
+
+The same work as commands: /status /positions /pause /resume /closeall /help"""
+
+# Keyboard that stays at the bottom of the chat. Sent with every message, so it comes back
+# even if you hide it or clear the chat.
+MAIN_KEYBOARD = {
+    "keyboard": [
+        [{"text": "💰 Status"}, {"text": "📊 Positions"}],
+        [{"text": "⏸ Pause"}, {"text": "▶️ Resume"}],
+        [{"text": "🛑 Close all"}, {"text": "❓ Help"}],
+    ],
+    "resize_keyboard": True,
+    "is_persistent": True,
+}
+BUTTONS = {"status": "/status", "positions": "/positions", "pause": "/pause", "resume": "/resume", "close all": "/closeall", "help": "/help"}
+CLOSEALL_BUTTON_SECONDS = 120  # a "Yes, close all" button older than this does nothing
+MENU = [
+    {"command": "status", "description": "Balance, profit, running or paused"},
+    {"command": "positions", "description": "Your positions and the target's"},
+    {"command": "pause", "description": "Stop placing new orders"},
+    {"command": "resume", "description": "Start copying again"},
+    {"command": "closeall", "description": "Close the bot's positions and pause"},
+    {"command": "help", "description": "What the buttons do"},
+]
+
+Reply = "str | tuple[str, dict]"  # text, or text with its own buttons
+
+
+class TelegramError(Exception):
+    pass
+
+
+class Telegram:
+    def __init__(self, token: str, chat_id: str, proxy: str = "", timeout: float = 40):
+        self._token = token
+        self.chat_id = str(chat_id)
+        self._session = requests.Session()
+        if proxy:
+            self._session.proxies = {"https": proxy, "http": proxy}
+        self._timeout = timeout
+        self._outbox: queue.Queue[tuple[str, dict] | None] = queue.Queue(maxsize=500)
+        self._stop = threading.Event()
+        self._threads: list[threading.Thread] = []
+
+    # ---- HTTP -------------------------------------------------------------
+
+    def _call(self, method: str, http_timeout: float | None = None, **params: Any) -> Any:
+        """params go to Telegram as-is (note getUpdates has its own `timeout` param)."""
+        url = f"https://api.telegram.org/bot{self._token}/{method}"
+        try:
+            r = self._session.post(url, json=params, timeout=http_timeout or self._timeout)
+            data = r.json()
+        except (requests.RequestException, ValueError) as e:
+            # Request errors contain the URL, and the URL contains the token: never pass them on as-is.
+            raise TelegramError(f"{type(e).__name__}: {str(e).replace(self._token, '<token>')}") from None
+        if not data.get("ok"):
+            raise TelegramError(f"{method}: {data.get('description', 'unknown error')}")
+        return data["result"]
+
+    def check(self) -> str:
+        """Confirm the token works; returns the bot's @username."""
+        return self._call("getMe", http_timeout=20)["username"]
+
+    # ---- sending ----------------------------------------------------------
+
+    def send(self, text: str, markup: dict | None = None) -> None:
+        """Queue a message. Never blocks the trading loop."""
+        try:
+            self._outbox.put_nowait((text[:MAX_LEN], markup or MAIN_KEYBOARD))
+        except queue.Full:
+            log.warning("telegram outbox full, dropping a message")
+
+    def _sender(self) -> None:
+        while True:
+            item = self._outbox.get()
+            if item is None:
+                return
+            text, markup = item
+            for attempt in range(5):
+                try:
+                    self._call("sendMessage", http_timeout=20, chat_id=self.chat_id, text=text, disable_web_page_preview=True, reply_markup=markup)
+                    break
+                except TelegramError as e:
+                    wait = min(2**attempt * 2, 30)
+                    log.warning("telegram send failed (%s), retry in %ss", e, wait)
+                    if self._stop.wait(wait) and attempt >= 1:
+                        break
+            time.sleep(0.05)  # stay far under Telegram's rate limit
+
+    # ---- receiving commands ----------------------------------------------
+
+    def _reply(self, handle: Callable[[str], Any], text: str) -> None:
+        try:
+            reply = handle(text)
+        except Exception as e:  # a bad command must not kill the poller
+            log.exception("telegram command failed")
+            reply = f"Error: {type(e).__name__}"
+        if isinstance(reply, tuple):
+            self.send(*reply)
+        elif reply:
+            self.send(reply)
+
+    def _on_button(self, handle: Callable[[str], Any], cq: dict[str, Any]) -> None:
+        """A tap on a button under a message (only the close-all confirmation has them)."""
+        msg = cq.get("message") or {}
+        chat = str((msg.get("chat") or {}).get("id", ""))
+        try:
+            self._call("answerCallbackQuery", http_timeout=20, callback_query_id=cq["id"])
+        except TelegramError as e:
+            log.debug("telegram: %s", e)
+        if chat != self.chat_id:
+            log.warning("telegram: ignoring button from unknown chat %s", chat)
+            return
+        try:  # remove the buttons so they cannot be tapped twice
+            self._call("editMessageReplyMarkup", http_timeout=20, chat_id=self.chat_id, message_id=msg.get("message_id"), reply_markup={"inline_keyboard": []})
+        except TelegramError as e:
+            log.debug("telegram: %s", e)
+        data = str(cq.get("data", ""))
+        if data.startswith("closeall:"):
+            try:
+                age = time.time() - int(data.split(":", 1)[1])
+            except ValueError:
+                return
+            if age > CLOSEALL_BUTTON_SECONDS:
+                self.send("That button has expired. Tap 🛑 Close all again if you still want to close.")
+            else:
+                self._reply(handle, "/closeall confirm")
+        elif data == "cancel":
+            self.send("Cancelled. Nothing was closed.")
+
+    def _poller(self, handle: Callable[[str], Any]) -> None:
+        offset = None
+        try:  # the "/" menu in the chat
+            self._call("setMyCommands", http_timeout=20, commands=MENU)
+        except TelegramError as e:
+            log.debug("telegram: %s", e)
+        # Skip commands sent while the bot was off, so an old /closeall is not run by surprise.
+        try:
+            old = self._call("getUpdates", http_timeout=20, offset=-1)
+            if old:
+                offset = old[-1]["update_id"] + 1
+        except TelegramError as e:
+            log.warning("telegram: %s", e)
+        warned: set[str] = set()
+        failures = 0
+        while not self._stop.is_set():
+            try:
+                updates = self._call("getUpdates", http_timeout=45, offset=offset, timeout=30, allowed_updates=["message", "callback_query"])
+                failures = 0
+            except TelegramError as e:
+                failures += 1
+                wait = min(5 * failures, 60)
+                if failures in (1, 5) or failures % 20 == 0:
+                    log.warning("telegram poll failed (%s), retry in %ss", e, wait)
+                self._stop.wait(wait)
+                continue
+            for u in updates:
+                offset = u["update_id"] + 1
+                if "callback_query" in u:
+                    self._on_button(handle, u["callback_query"])
+                    continue
+                msg = u.get("message") or {}
+                chat = str((msg.get("chat") or {}).get("id", ""))
+                text = (msg.get("text") or "").strip()
+                if not text:
+                    continue
+                if chat != self.chat_id:
+                    if chat not in warned:
+                        warned.add(chat)
+                        log.warning("telegram: ignoring message from unknown chat %s", chat)
+                    continue
+                self._reply(handle, text)
+
+    def start(self, handle: Callable[[str], Any]) -> None:
+        for target, args in ((self._sender, ()), (self._poller, (handle,))):
+            t = threading.Thread(target=target, args=args, daemon=True, name=f"telegram-{target.__name__}")
+            t.start()
+            self._threads.append(t)
+
+    def stop(self, flush_seconds: float = 10) -> None:
+        """Send what is still queued (up to flush_seconds), then stop."""
+        self._stop.set()
+        try:
+            self._outbox.put_nowait(None)
+        except queue.Full:
+            pass
+        for t in self._threads:
+            if t.name.endswith("_sender"):
+                t.join(flush_seconds)
+
+
+# ---- commands ---------------------------------------------------------------
+
+
+def _money(x: float) -> str:
+    sign = "-" if x < 0 else "+"
+    return f"{sign}${abs(x):,.2f}"
+
+
+def _pos_lines(rows: list[dict[str, Any]], show_pnl: bool) -> list[str]:
+    if not rows:
+        return ["  (none)"]
+    out = []
+    for r in sorted(rows, key=lambda r: -abs(r["value"])):
+        side = "LONG" if r["size"] > 0 else "SHORT"
+        out.append(f"• {r['coin']} {side} {abs(r['size']):g} · ${abs(r['value']):,.2f} · {r['leverage']}x {r['mode']}")
+        detail = []
+        if r["entry"]:
+            detail.append(f"entry {r['entry']:g}")
+        if show_pnl:
+            detail.append(f"PnL {_money(r['upnl'])}")
+        if detail:
+            out.append("   " + " · ".join(detail))
+    if len(rows) > 1:
+        total = f"  Total ${sum(abs(r['value']) for r in rows):,.2f}"
+        if show_pnl:
+            total += f" · PnL {_money(sum(r['upnl'] for r in rows))}"
+        out.append(total)
+    return out
+
+
+def _command(text: str) -> tuple[str, list[str]]:
+    """'/status@mybot x' -> ('/status', ['x']); a keyboard button like '💰 Status' -> ('/status', [])."""
+    if text.startswith("/"):
+        parts = text.split()
+        return parts[0].split("@")[0].lower(), parts[1:]
+    words = re.sub(r"[^a-z ]", "", text.lower()).split()
+    return BUTTONS.get(" ".join(words), ""), []
+
+
+def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
+    def handle(text: str) -> Any:
+        cmd, args = _command(text)
+        snap = bot.snapshot
+
+        if cmd in ("/start", "/help"):
+            return HELP
+
+        if cmd == "/status":
+            if snap is None:
+                return "Starting up, no data yet. Try again in a few seconds."
+            age = time.time() - snap["time"]
+            live = not snap["dry_run"]
+            mine = snap["mine"]
+            lines = [
+                f"{'⏸ PAUSED' if bot.paused else '▶️ RUNNING'} · {'LIVE' if live else 'DRY RUN (no real orders)'}",
+                "",
+                f"💰 Balance: ${snap['my_equity']:,.2f}",
+            ]
+            if snap.get("profit") is not None:
+                lines.append(f"📈 Profit since bot start: {_money(snap['profit'])}")
+                if abs(snap.get("net_deposits") or 0) >= 0.01:
+                    lines.append(f"💵 You added since start: {_money(snap['net_deposits'])} (not counted as profit)")
+            pos = f"📊 Open positions: {len(mine)}"
+            if mine:
+                pos += f" · worth ${sum(abs(r['value']) for r in mine):,.2f}"
+                if live:
+                    pos += f" · PnL {_money(sum(r['upnl'] for r in mine))}"
+            lines.append(pos)
+            if bot.cfg.stop_equity_usd > 0:
+                lines.append(f"🛑 Stop-loss at: ${bot.cfg.stop_equity_usd:,.2f}")
+            lines += ["", f"🎯 Target: ${snap['target_equity']:,.0f} · {len(snap['target'])} position(s) · you copy {snap['ratio']:.6f}x"]
+            if snap["ignored"]:
+                lines.append("⏳ Waiting for target's next trade in: " + ", ".join(sorted(snap["ignored"])))
+            vu = snap.get("agent_valid_until")
+            if vu:
+                days = (vu / 1000 - time.time()) / 86400
+                lines.append(f"🔑 API wallet valid until {datetime.fromtimestamp(vu / 1000).strftime('%Y-%m-%d')} ({days:.0f} days left)")
+            elif vu == 0:
+                lines.append("🔑 API wallet: NOT AUTHORIZED or EXPIRED. Create a new one!")
+            for coin, secs in sorted((snap.get("cooldown") or {}).items()):
+                lines.append(f"⚠️ {coin}: last order was rejected, retrying in {secs / 60:.0f} min")
+            lines.append(f"🕒 Last check: {datetime.fromtimestamp(snap['time']).strftime('%H:%M:%S')} ({age:.0f}s ago)")
+            if age > max(120, bot.cfg.poll_seconds * 6):
+                lines.append("⚠️ No successful check for a while. Network or API problem?")
+            return "\n".join(lines)
+
+        if cmd == "/positions":
+            if snap is None:
+                return "Starting up, no data yet. Try again in a few seconds."
+            return "\n".join(
+                ["📊 YOUR positions", *_pos_lines(snap["mine"], not snap["dry_run"]), "", "🎯 TARGET positions", *_pos_lines(snap["target"], True)]
+            )
+
+        if cmd == "/pause":
+            if bot.paused:
+                return "Already paused."
+            bot.paused = True
+            return "⏸ PAUSED. No new orders will be sent; your open positions stay open. Tap ▶️ Resume to continue."
+
+        if cmd == "/resume":
+            if not bot.paused:
+                return "Already running."
+            bot.paused = False
+            return "▶️ RESUMED. On the next check the bot will match the target again (this may trade right away)."
+
+        if cmd == "/closeall":
+            if args[:1] != ["confirm"]:
+                buttons = {
+                    "inline_keyboard": [
+                        [
+                            {"text": "Yes, close all", "callback_data": f"closeall:{int(time.time())}"},
+                            {"text": "Cancel", "callback_data": "cancel"},
+                        ]
+                    ]
+                }
+                return (
+                    "This closes ALL positions the bot opened (at market price) and pauses the bot.\n"
+                    f"Are you sure? (The button works for {CLOSEALL_BUTTON_SECONDS // 60} minutes; or send /closeall confirm)",
+                    buttons,
+                )
+            bot.close_all_requested = True
+            return "Closing the bot's positions on the next check (within a few seconds)..."
+
+        return "Unknown command. Use the buttons below, or send /help"
+
+    return handle
+
+
+def find_chat_id(token: str, proxy: str = "") -> int:
+    """For setup: wait for any message to the bot and return the sender's chat id."""
+    tg = Telegram(token, "0", proxy)
+    name = tg.check()
+    print(f"Open Telegram, find @{name}, and send it any message (for example: hi). Waiting...")
+    offset = None
+    while True:
+        updates = tg._call("getUpdates", http_timeout=45, offset=offset, timeout=30)
+        for u in updates:
+            offset = u["update_id"] + 1
+            chat = (u.get("message") or {}).get("chat")
+            if chat:
+                return int(chat["id"])

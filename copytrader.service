@@ -1,0 +1,33 @@
+# Runs the bot in the background, starts it at boot, restarts it after a crash.
+# It does NOT restart after the stop-loss (exit 2) or a problem you must fix (exit 3).
+#
+# Install (as your normal user, not root):
+#   mkdir -p ~/.config/systemd/user
+#   cp copytrader.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now copytrader
+#   loginctl enable-linger $USER      # keep it running when you are logged out
+#
+# Status / logs / stop:
+#   systemctl --user status copytrader
+#   journalctl --user -u copytrader -f
+#   systemctl --user stop copytrader
+
+[Unit]
+Description=Hyperliquid copy trader
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=900
+StartLimitBurst=5
+
+[Service]
+WorkingDirectory=%h/hl-copytrader
+ExecStart=%h/hl-copytrader/.venv/bin/python -m copytrader
+Restart=on-failure
+RestartSec=30
+RestartPreventExitStatus=2 3
+KillSignal=SIGINT
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
