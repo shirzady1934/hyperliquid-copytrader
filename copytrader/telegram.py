@@ -344,7 +344,7 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
             for c, px in sorted((snap.get("stops") or {}).items()):
                 lines.append(f"🛡 {c} backup stop on the exchange: {_price(px)} (works even if the bot is off)")
             for c in sorted(snap.get("hold") or {}):
-                lines.append(f"✋ {c}: the target's balance changed without a trade, keeping your position for now")
+                lines.append(f"✋ {c}: your copy is not exactly the target's share. Keeping its size until they trade, or for up to {bot.cfg.hold_hours:g} hours")
             if snap["ignored"]:
                 lines.append("⏳ Waiting for target's next trade in: " + ", ".join(sorted(snap["ignored"])))
             vu = snap.get("agent_valid_until")

@@ -1401,6 +1401,32 @@ def test_target_withdrawal_does_not_make_us_buy(tmp_path):
     assert sum("took money out" in m for m in inbox.msgs) == 1
 
 
+def test_gap_around_the_threshold_is_not_reported_as_a_withdrawal(tmp_path):
+    """A last small add is skipped, so the copy sits ~10% short. Tiny balance moves must not send messages."""
+    v, bot, inbox, c = _all_in(tmp_path)
+    _unified(v, 1_000_000.0, 44.3); _run(bot, c)  # adds: we are 9.7% short, under the 10% threshold
+    for _ in range(5):
+        _unified(v, 990_000.0, 44.3)  # 10.6% short
+        for _ in range(10): _run(bot, c, 30)
+        assert "BTC" in bot.state.hold
+        _unified(v, 1_000_000.0, 44.3)
+        for _ in range(10): _run(bot, c, 30)
+        assert "BTC" not in bot.state.hold
+    assert v.orders == [] and not any("money" in m for m in inbox.msgs)
+
+
+def test_each_real_withdrawal_is_reported_once_even_when_the_gap_hovers(tmp_path):
+    v, bot, inbox, c = _all_in(tmp_path)
+    told = lambda: sum("took money out" in m for m in inbox.msgs)
+    for eq in (850_000.0, 950_000.0, 850_000.0, 950_000.0, 850_000.0):
+        _unified(v, eq, 40.0)
+        for _ in range(10): _run(bot, c, 30)
+    assert v.orders == [] and told() == 1
+    _unified(v, 600_000.0, 40.0)
+    for _ in range(10): _run(bot, c, 30)
+    assert told() == 2 and "$850,000 -> $600,000" in inbox.msgs[-1]
+
+
 def test_wait_survives_restart_and_ends_after_24_hours(tmp_path):
     v, bot, _, c = _all_in(tmp_path)
     _unified(v, 2_000_000.0, 40.0); _run(bot, c)
