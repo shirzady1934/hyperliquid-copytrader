@@ -105,7 +105,7 @@ def main() -> int:
     except SystemExit as e:  # e.g. damaged state file
         log.error(e.code)
         if tg:
-            tg.send(f"Bot could not start: {e.code}")
+            tg.send(f"❌ **Bot could not start**\n{e.code}")
             tg.stop()
         return 3
     code = 0
@@ -125,8 +125,8 @@ def main() -> int:
             if tg:
                 tg.start(make_handler(bot))
                 bot.notify(
-                    f"Bot started ({'DRY RUN' if cfg.dry_run else 'LIVE'}), copying {cfg.target_address[:6]}…{cfg.target_address[-4:]}.\n"
-                    "Send /help for commands."
+                    f"🚀 **Bot started** ({'practice mode, no real orders' if cfg.dry_run else 'LIVE, real money'})\n"
+                    f"Copying trader {cfg.target_address[:6]}…{cfg.target_address[-4:]}"
                 )
             feed = None
             if cfg.live_feed:
@@ -137,20 +137,20 @@ def main() -> int:
             finally:
                 if feed:
                     feed.stop()
-            bot.notify("Bot stopped by you. Open positions are left as they are.")
+            bot.notify("⏹ **Bot stopped**\nYour open trades stay open.")
     except SystemExit as e:
         if isinstance(e.code, str):
             log.error(e.code)
-            bot.notify(f"Bot could not start: {e.code}")
+            bot.notify(f"❌ **Bot could not start**\n{e.code}")
             code = 3  # needs you to fix something: the service does not restart on this
         else:
             code = e.code or 0
             if code:
-                bot.notify(f"Bot stopped (exit code {code}). It will NOT restart by itself.")
+                bot.notify(f"⏹ **Bot stopped** (exit code {code})\nIt will NOT restart by itself.")
     except Exception as e:
         log.exception("unexpected error, stopping")
         bot.notify(
-            f"Bot CRASHED: {type(e).__name__}: {str(e)[:300]}. "
+            f"❌ **Bot CRASHED**\n{type(e).__name__}: {str(e)[:300]}\n\n"
             "If it runs as the systemd service it restarts in 30 s; if you started it by hand, start it again."
         )
         code = 1

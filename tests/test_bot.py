@@ -500,7 +500,7 @@ def test_close_all_closes_and_pauses(tmp_path):
     bot.close_all_requested = True
     bot.step()
     assert v.pos[ME] == {} and bot.paused
-    assert any("all of the bot's positions are closed" in m for m in inbox.msgs)
+    assert any("all of the bot's trades are closed" in m for m in inbox.msgs)
     bot.step()
     assert v.pos[ME] == {}
 
@@ -537,7 +537,7 @@ def test_target_change_messages(tmp_path):
     v.pos[TARGET] = {}
     bot.step()
     text = "\n".join(inbox.msgs)
-    assert "Target OPENED ETH long" in text and "Target FLIPPED ETH to short" in text and "Target CLOSED ETH short" in text
+    assert "New trade: ETH LONG" in text and "ETH: turned around to SHORT" in text and "Trade closed: ETH SHORT" in text
 
 
 # ---------------- telegram ----------------
@@ -556,7 +556,7 @@ def test_telegram_commands(tmp_path):
     st = h("/status")
     assert "RUNNING" in st and "LIVE" in st and "API wallet valid until" in st
     pos = h("/positions")
-    assert "BTC: LONG (betting the price goes UP)" in pos and "Leverage: 2x" in pos and "Amount: 20 BTC" in pos
+    assert "**BTC LONG** (earns when the price goes up)" in pos and "(20 BTC)" in pos
     assert "PAUSED" in h("/pause") and bot.paused
     assert "Already paused" in h("/pause")
     assert "RESUMED" in h("/resume@mybot") and not bot.paused
@@ -564,7 +564,7 @@ def test_telegram_commands(tmp_path):
     assert "/closeall confirm" in text and not bot.close_all_requested
     assert buttons["inline_keyboard"][0][0]["callback_data"].startswith("closeall:")
     # keyboard buttons work like the commands
-    assert "Balance" in h("💰 Status") and "YOUR positions" in h("📊 Positions")
+    assert "Balance" in h("💰 Status") and "YOUR TRADES" in h("📊 Positions")
     assert "PAUSED" in h("⏸ Pause") and bot.paused and "RESUMED" in h("▶️ Resume")
     assert isinstance(h("🛑 Close all"), tuple) and not bot.close_all_requested
     h("/closeall confirm")
@@ -638,11 +638,11 @@ def test_target_open_message_explains_skipped_copy(tmp_path):
     v.pos[TARGET] = {"BTC": 0.2}  # $10,000 on a $1M account: our share is $0.45
     bot.step()
     text = "\n".join(inbox.msgs)
-    assert "Target OPENED BTC long" in text and "Too small to copy" in text and "$0.45" in text
+    assert "New trade: BTC LONG" in text and "Too small to copy" in text and "$0.45" in text
     assert v.orders == []
     v.pos[TARGET] = {"BTC": 0.2, "ETH": 100.0}  # $300,000: our share is $13.50
     bot.step()
-    assert "Your copy: ~$13.50" in "\n".join(inbox.msgs)
+    assert "You: opened ETH LONG, $13.50" in "\n".join(inbox.msgs)
 
 
 def test_cannot_size_is_logged_once(tmp_path, caplog):
@@ -717,7 +717,7 @@ def test_bot_copies_every_trade_and_holds_the_minimum(tmp_path):
     v.pos[TARGET] = {"BTC": 0.2}  # $10,000: share $4.90
     bot.step()
     assert len(v.orders) == 1 and 11 <= v.pos[ME]["BTC"] * 50_000 <= 11.5
-    assert "copying at the minimum order" in "\n".join(inbox.msgs)
+    assert "so the bot uses the minimum" in "\n".join(inbox.msgs)
     v.pos[TARGET] = {"BTC": 0.15}  # target reduces: we stay at the minimum, no churn
     bot.step()
     assert len(v.orders) == 1
@@ -808,7 +808,7 @@ def test_deposit_is_not_shown_as_profit(tmp_path):
     bot.step()
     assert bot.snapshot["profit"] == pytest.approx(3.0)
     status = make_handler(bot)("/status")
-    assert "Profit since bot start: +$3.00" in status and "You added since start: +$590.10" in status
+    assert "Profit since start: **+$3.00**" in status and "Money you added: $590.10" in status
     # the start point survives a restart
     again = CopyTrader(make_cfg(tmp_path), v, clock=lambda: t[0])
     assert again.state.start_equity == pytest.approx(484.91) and again.state.start_ms == NOW * 1000
@@ -918,7 +918,7 @@ def test_close_all_keeps_going_after_a_network_error(tmp_path):
     bot.close_all_requested = True
     bot.step()
     assert v.pos[ME] == {} and bot.paused
-    assert any("all of the bot's positions are closed" in m for m in inbox.msgs)
+    assert any("all of the bot's trades are closed" in m for m in inbox.msgs)
 
 
 def test_stop_loss_retries_an_unfilled_close_with_a_wider_limit(tmp_path, monkeypatch):
@@ -995,7 +995,7 @@ def test_leaves_your_own_position_alone_when_the_target_trades_it(tmp_path):
     bot.step()
     bot.step()
     assert v.pos[ME]["SOL"] == 5.0 and v.pos[ME]["ETH"] == pytest.approx(0.6)
-    assert sum("you hold a position the bot did not open" in m for m in inbox.msgs) == 1
+    assert sum("the bot did not open it" in m for m in inbox.msgs) == 1
     v.pos[TARGET] = {"ETH": 100.0}
     bot.step()
     assert v.pos[ME]["SOL"] == 5.0
@@ -1108,7 +1108,7 @@ def test_target_open_message_says_when_a_coin_is_not_copied(tmp_path):
     v.pos[TARGET] = {"BTC": 20.0}
     bot.step()
     text = "\n".join(inbox.msgs)
-    assert "Target OPENED BTC" in text and "Not copied" in text and "Your copy" not in text
+    assert "New trade: BTC" in text and "Not copied" in text and "You:" not in text
 
 
 @pytest.mark.parametrize("content", [b"null", b"[]", b'{"owned": 5}', b"\xff\xfe{"])
@@ -1424,7 +1424,7 @@ def test_each_real_withdrawal_is_reported_once_even_when_the_gap_hovers(tmp_path
     assert v.orders == [] and told() == 1
     _unified(v, 600_000.0, 40.0)
     for _ in range(10): _run(bot, c, 30)
-    assert told() == 2 and "$850,000 -> $600,000" in inbox.msgs[-1]
+    assert told() == 2 and "$850,000 → $600,000" in inbox.msgs[-1]
 
 
 def test_wait_survives_restart_and_ends_after_24_hours(tmp_path):
@@ -1553,3 +1553,56 @@ def test_stop_loss_also_clears_the_exchange_stop(tmp_path):
     with pytest.raises(SystemExit):
         _run(bot, c)
     assert "BTC" not in v.pos[ME] and v.live_stops == {}
+
+
+# ---------------- message style ----------------
+
+
+def test_one_message_per_trade_says_what_the_trader_and_you_did(tmp_path):
+    v = FakeVenue(); bot, inbox = live_bot(tmp_path, v)
+    bot.start(); bot.step(); inbox.msgs.clear()
+    v.pos[TARGET] = {"BTC": -20.0}; bot.step()
+    assert len(inbox.msgs) == 1
+    assert "New trade: BTC SHORT" in inbox.msgs[0] and "Trader: opened $1,000,000" in inbox.msgs[0] and "You: opened BTC SHORT, $6,000.00" in inbox.msgs[0]
+    v.pos[TARGET] = {}; bot.step()  # closing a short is a BUY: say "closed", never "bought"
+    assert len(inbox.msgs) == 2 and "You: closed BTC SHORT" in inbox.msgs[1] and "BUY" not in inbox.msgs[1]
+
+
+def test_trade_news_is_sent_even_when_our_order_breaks(tmp_path):
+    v = FakeVenue(); bot, inbox = live_bot(tmp_path, v)
+    bot.start(); bot.step(); inbox.msgs.clear()
+    def down(*a, **k): raise ConnectionError("down")
+    v.ioc_order = down
+    v.pos[TARGET] = {"BTC": 20.0}
+    with pytest.raises(ConnectionError):
+        bot.step()
+    assert len(inbox.msgs) == 1 and "New trade: BTC LONG" in inbox.msgs[0]
+
+
+def test_bold_is_rendered_and_everything_else_is_escaped():
+    from copytrader.telegram import _to_html
+    assert _to_html("**A & B**\n<html> 502") == "<b>A &amp; B</b>\n&lt;html&gt; 502"
+
+
+def test_message_telegram_cannot_format_is_sent_as_plain_text():
+    from copytrader import telegram as tgm
+    tg = tgm.Telegram("123:" + "x" * 35, "42"); sent = []
+    def call(method, http_timeout=None, **p):
+        if "parse_mode" in p: raise tgm.TelegramError("sendMessage: Bad Request: can't parse entities")
+        sent.append(p["text"])
+    tg._call = call
+    tg._post("**Hi** there", {})
+    assert sent == ["Hi there"]
+
+
+def test_positions_and_result_show_real_numbers(tmp_path):
+    from copytrader.telegram import _pos_lines
+    row = {"coin": "BTC", "size": -0.00816, "entry": 47054.2, "value": 381.20, "upnl": 2.76, "leverage": 3, "mode": "cross"}
+    text = "\n".join(_pos_lines([row], True, 1074.62, "your"))
+    assert "**BTC SHORT** (earns when the price goes down)" in text and "Profit: **+$2.76** (+0.7%)" in text
+    assert "Price: $47,054.20 → $46,715.69 now" in text and "Trade size is 35% of your balance" in text
+    assert "Loss: **-$5.00**" in "\n".join(_pos_lines([{**row, "upnl": -5.0}], True, 1074.62, "your"))
+    bot, _ = live_bot(tmp_path, FakeVenue()); bot.snapshot = {"mine": [row]}
+    from copytrader.logic import Order
+    assert "about +$2.89 profit" in bot._result(Order("BTC", True, 0.00816, True, "target closed"), 46700.0)
+    assert bot._result(Order("BTC", False, 0.001, False, "increase"), 46700.0) == ""

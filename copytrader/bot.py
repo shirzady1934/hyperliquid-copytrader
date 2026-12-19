@@ -6,6 +6,7 @@ import json
 import math
 import logging
 import os
+import re
 import threading
 import time
 from dataclasses import dataclass, field
@@ -318,6 +319,10 @@ def _side(size: float) -> str:
     return "long" if size > 0 else "short"
 
 
+def _arrow(size: float) -> str:
+    return "⬆️" if size > 0 else "⬇️"
+
+
 def _fmt_date(ms: float) -> str:
     return time.strftime("%Y-%m-%d %H:%M", time.localtime(ms / 1000))
 
@@ -358,6 +363,7 @@ class CopyTrader:
         self._missing: dict[str, float] = {}  # coin -> since when our copy is gone although we did not close it
         self._hold_told: dict[str, float] = {}  # coin -> target's balance when we last reported that it changed
         self._gap_logged: set[str] = set()
+        self._news: dict[str, str] = {}  # coin -> what the target did, sent together with what we did
         self._stops_checked_at = 0.0
         self._stop_retry_at: dict[str, float] = {}
         self._cannot_size = False  # log 'cannot size trades' once, not every cycle
@@ -374,6 +380,18 @@ class CopyTrader:
             self.notifier.send(prefix + text)
         except Exception:  # a broken notifier must never stop trading
             log.debug("notifier failed", exc_info=True)
+
+    def _tell(self, coin: str, text: str) -> None:
+        """Add to the message about the target's trade in this coin, or send on its own when there is none."""
+        if coin in self._news:
+            self._news[coin] += "\n" + text
+        else:
+            self.notify(text)
+
+    def _flush_news(self) -> None:
+        news, self._news = self._news, {}
+        for text in news.values():
+            self.notify(text)
 
     # ---- setup -------------------------------------------------------------
 
@@ -473,7 +491,7 @@ class CopyTrader:
             if at_start:
                 raise SystemExit(msg)
             self.agent_valid_until = 0
-            self.notify("ACTION NEEDED: " + msg)
+            self.notify("🔑 **ACTION NEEDED**\n" + msg)
             log.error(msg)
             return
         self.agent_valid_until = float(match[0]["validUntil"])
@@ -484,8 +502,8 @@ class CopyTrader:
             if days_left <= d and d not in self._agent_warned:
                 self._agent_warned.update(x for x in AGENT_WARN_DAYS if x >= days_left)  # all passed ones: one message
                 self.notify(
-                    f"API wallet expires in {max(days_left, 0):.1f} days ({_fmt_date(self.agent_valid_until)}). "
-                    "Create a new one on app.hyperliquid.xyz -> More -> API, put the key in HL_SECRET_KEY in .env, and restart the bot."
+                    f"🔑 **Your API wallet expires in {max(days_left, 0):.1f} days** ({_fmt_date(self.agent_valid_until)})\n"
+                    "Without it the bot cannot trade. Create a new one on app.hyperliquid.xyz -> More -> API, put the key in HL_SECRET_KEY in .env, and restart the bot."
                 )
                 break
 
@@ -540,7 +558,7 @@ class CopyTrader:
             self._save()
             closing = self.state.owned & set(mine)
             self._close_owned(mine, mids, "close-all command")
-            self._report_leftovers("close-all")
+            self._report_leftovers("Close all")
             # You wanted out: /resume must not buy the same trades back.
             waiting = sorted(c for c in closing if c in target)
             for c in waiting:
@@ -555,8 +573,8 @@ class CopyTrader:
                 except Exception as e:
                     log.warning("after close-all: could not re-read the account (%s)", type(e).__name__)
             self._save()
-            note = f" It will not reopen {', '.join(waiting)}: it waits for the target's next new trade there." if waiting else ""
-            self.notify("PAUSED. Send /resume to copy again." + note)
+            note = f"\nIt will not reopen {', '.join(waiting)}. It waits for the trader's next new trade there." if waiting else ""
+            self.notify("⏸ **Bot is PAUSED**\nTap ▶️ Resume to copy again." + note)
             return []
 
         level = self.stop_level()
@@ -623,7 +641,7 @@ class CopyTrader:
             text = f"{c}: you hold a position the bot did not open, so it is NOT copying the target's {c} trades. Close yours in the app if you want the bot to copy {c}."
             if self._last_problem.get(c) != "yours":
                 log.warning(text)
-            self._problem(c, "yours", text)
+            self._problem(c, "yours", f"✋ **{c}: not copied**\nYou hold {c} yourself, and the bot did not open it. Close yours in the app if you want the bot to copy {c}.")
 
         profit = None  # not known while deposits/withdrawals do not explain the balance: a deposit is never shown as profit
         if self.state.start_equity and (not cfg.account_address or not self._flows_stale(real_equity)):
@@ -652,6 +670,8 @@ class CopyTrader:
             "cooldown": {c: until - now for (c, _ro), (until, _) in self._cooldown.items() if until > now},
         }
 
+        if self.plan_only or self.paused:
+            self._flush_news()
         if self.plan_only:
             for o in orders:
                 log.info("CHECK ONLY, would send: %s", self._describe(o, mids[o.coin]))
@@ -662,28 +682,31 @@ class CopyTrader:
             # Sizes move a little on every check with both balances; only a different plan is worth a new message.
             plan = tuple((o.coin, o.is_buy, o.reason) for o in orders)
             if orders and plan != self._paused_plan:
-                lines = [self._describe(o, mids[o.coin]) for o in orders]
-                self.notify("PAUSED, so these orders were NOT sent:\n" + "\n".join(lines))
+                lines = [f"• {self._plain(o, mids[o.coin])}" for o in orders]
+                self.notify("⏸ **PAUSED: these trades were NOT sent**\n" + "\n".join(lines))
             self._paused_plan = plan
             self._sync_stops(my_state, mids, real_equity, now)  # paused or not, open positions stay protected
             return []
         self._paused_plan = ()
 
         sent = []
-        for o in orders:
-            until, _ = self._cooldown.get((o.coin, o.reduce_only), (0.0, 0.0))
-            if until > now:
-                continue  # rejected recently: wait before trying this again
-            done = self._execute(o, target.get(o.coin), mine.get(o.coin), mids[o.coin])
-            sent.append(o)
-            if done:
-                if o.coin in target and o.reason in ("open", "increase", "reduce"):
-                    self.state.ref[o.coin] = target[o.coin].size
-                    self.state.ref_equity[o.coin] = target_equity
-                    self._end_hold(o.coin)
-                else:
-                    self._forget_sync(o.coin)
-                self._save()
+        try:
+            for o in orders:
+                until, _ = self._cooldown.get((o.coin, o.reduce_only), (0.0, 0.0))
+                if until > now:
+                    continue  # rejected recently: wait before trying this again
+                done = self._execute(o, target.get(o.coin), mine.get(o.coin), mids[o.coin])
+                sent.append(o)
+                if done:
+                    if o.coin in target and o.reason in ("open", "increase", "reduce"):
+                        self.state.ref[o.coin] = target[o.coin].size
+                        self.state.ref_equity[o.coin] = target_equity
+                        self._end_hold(o.coin)
+                    else:
+                        self._forget_sync(o.coin)
+                    self._save()
+        finally:  # what the target did must reach you even when our order fails
+            self._flush_news()
 
         # Forget coins we no longer hold and no longer want.
         if not cfg.dry_run and sent:
@@ -736,7 +759,7 @@ class CopyTrader:
         if not self._my_mode or now - self._my_mode_at > ACCOUNT_MODE_SECONDS:
             mode = self.venue.abstraction(self.cfg.account_address)
             if self._my_mode and mode != self._my_mode:
-                self.notify(f"Your Hyperliquid account mode changed from {self._my_mode} to {mode}. The bot adapts, but check that Status shows the right balance.")
+                self.notify(f"ℹ️ **Your Hyperliquid account mode changed**\n{self._my_mode} → {mode}. The bot adapts. Please check that 💰 Status shows the right balance.")
             self._my_mode, self._my_mode_at = mode, now
         return self.venue.spot_usdc(self.cfg.account_address) if self._my_mode in UNIFIED_MODES else account_value(my_state)
 
@@ -776,7 +799,9 @@ class CopyTrader:
             text = (f"{c}: your copy was closed, but not by the bot (stop order, liquidation, or closed by hand). "
                     f"The target still holds theirs. The bot will NOT reopen it; it waits for the target's next new {c} trade.")
             log.warning(text)
-            self.notify(text)
+            self.notify(f"⚠️ **Your {c} trade was closed, but not by the bot**\n"
+                        "Possible reasons: the stop order, a liquidation, or you closed it in the app.\n\n"
+                        f"The trader still holds theirs. The bot will NOT reopen yours. It waits for their next new {c} trade.")
         return unsure
 
     def _guard_low_target(self, orders: list[Order], target_equity: float, now: float) -> list[Order]:
@@ -812,7 +837,7 @@ class CopyTrader:
                 text = f"{o.coin}: the target uses more than your limit allows. Copy kept smaller, so at most {self.cfg.max_margin_pct:.0%} of your balance is in use."
                 if self._last_problem.get(o.coin) != "margin-cap":
                     log.info(text)
-                self._problem(o.coin, "margin-cap", text)
+                self._problem(o.coin, "margin-cap", f"🧢 **{o.coin}: your trade is kept smaller**\nThe trader uses more than your limit allows. At most {self.cfg.max_margin_pct:.0%} of your balance is put into trades.")
             if size * px < self.cfg.min_order_usd:
                 continue
             budget -= size * px / lev
@@ -878,7 +903,8 @@ class CopyTrader:
             text = (f"{coin}: the target {what}: ${base:,.0f} -> ${target_equity:,.0f}, without trading. Your position stays "
                     f"the same size until they trade, or for {self.cfg.hold_hours:g} hours.")
             log.info(text)
-            self.notify(text)
+            self.notify(f"💸 **The trader {what}**\n${base:,.0f} → ${target_equity:,.0f}, without trading.\n\n"
+                        f"Your {coin} trade stays the same size until they trade, or for {self.cfg.hold_hours:g} hours.")
         elif coin not in self._hold_told and coin not in self._gap_logged:
             self._gap_logged.add(coin)
             log.info("%s: your copy is a little %s than the target's share (small changes were skipped). Waiting for their next trade, or %g hours",
@@ -940,7 +966,7 @@ class CopyTrader:
                 except OrderRejected as e:
                     self._stop_retry_at[c] = now + STOP_RETRY_SECONDS
                     log.warning("%s: stop order refused: %s", c, e)
-                    self._problem("stop:" + c, str(e), f"{c}: could not place the backup stop order on the exchange ({e}). The bot's own stop-loss still works while it runs.")
+                    self._problem("stop:" + c, str(e), f"⚠️ **{c}: the backup stop order could not be placed**\nReason: {e}\nThe bot's own stop-loss still works while the bot is running.")
                     continue
                 stops[c] = {"oid": oid, "px": px, "size": size}
                 self._last_problem.pop("stop:" + c, None)
@@ -999,40 +1025,62 @@ class CopyTrader:
             if a is not None and b is not None and a.size == b.size:
                 continue
             px = mids.get(coin, 0.0)
+            def usd(size: float) -> str:
+                return f"${abs(size) * px:,.0f} ({abs(size):g} {coin})"
+
             if a is None:
                 msg = f"Target OPENED {coin} {_side(b.size)} {abs(b.size):g} (~${abs(b.size) * px:,.0f}, {b.leverage}x)"
+                text = f"{_arrow(b.size)} **New trade: {coin} {_side(b.size).upper()}**\n🎯 Trader: opened {usd(b.size)}"
             elif b is None:
                 msg = f"Target CLOSED {coin} {_side(a.size)}"
+                text = f"🏁 **Trade closed: {coin} {_side(a.size).upper()}**\n🎯 Trader: closed {usd(a.size)}"
             elif (a.size > 0) != (b.size > 0):
                 msg = f"Target FLIPPED {coin} to {_side(b.size)} {abs(b.size):g}"
+                text = f"🔄 **{coin}: turned around to {_side(b.size).upper()}** {_arrow(b.size)}\n🎯 Trader: now holds {usd(b.size)}"
             else:
-                verb = "ADDED to" if abs(b.size) > abs(a.size) else "REDUCED"
-                msg = f"Target {verb} {coin} {_side(b.size)}: {abs(a.size):g} -> {abs(b.size):g}"
+                grew = abs(b.size) > abs(a.size)
+                msg = f"Target {'ADDED to' if grew else 'REDUCED'} {coin} {_side(b.size)}: {abs(a.size):g} -> {abs(b.size):g}"
+                text = (f"{'➕' if grew else '➖'} **{coin} {_side(b.size).upper()}: {'trade made bigger' if grew else 'trade made smaller'}**\n"
+                        f"🎯 Trader: ${abs(a.size) * px:,.0f} → ${abs(b.size) * px:,.0f}")
+            note = ""
             if coin in self.state.ignored:
-                msg += " (old position, not copied)"
+                note = "⏸ Not copied: this trade is from before the bot started"
             elif b is not None and (a is None or (a.size > 0) != (b.size > 0)):
                 # New or flipped position: say what our copy is worth, so a skipped copy is not a mystery.
+                least = self.cfg.min_order_usd
                 if coin not in tradable:
-                    msg += "\nNot copied: excluded by COINS_ALLOW / COINS_BLOCK, or not a main perp market"
+                    note = f"⏸ Not copied: the bot does not trade {coin} (blocked in your settings, or not a main crypto market)"
                 elif coin in yours:
-                    msg += "\nNot copied: you hold this coin yourself, and the bot leaves your positions alone"
+                    note = f"⏸ Not copied: you hold {coin} yourself, and the bot leaves your trades alone"
                 elif ratio > 0 and px > 0:
                     share = abs(b.size) * ratio * px
                     copy = abs(want.get(coin, 0.0)) * px  # after the caps and the minimum
-                    if copy < self.cfg.min_order_usd and share < self.cfg.min_order_usd:
-                        msg += f"\nToo small to copy: your share would be ~${share:,.2f} (minimum order ${self.cfg.min_order_usd:,.0f})"
-                    elif copy < self.cfg.min_order_usd:
-                        msg += f"\nNot copied now: your share is ~${share:,.2f}, but MAX_TOTAL_LEVERAGE / MAX_COIN_NOTIONAL_USD leave ~${copy:,.2f} (minimum order ${self.cfg.min_order_usd:,.0f})"
-                    elif share < self.cfg.min_order_usd:
-                        msg += f"\nYour share would be ~${share:,.2f}: copying at the minimum order instead (~${copy:,.2f})"
-                    else:
-                        msg += f"\nYour copy: ~${copy:,.2f}"
-            log.info(msg)
-            self.notify(msg)
+                    if copy < least and share < least:
+                        note = f"⏸ Too small to copy: your share would be ${share:,.2f} (the minimum is ${least:,.0f})"
+                    elif copy < least:
+                        note = f"⏸ Not copied now: your share is ${share:,.2f}, but your limits leave only ${copy:,.2f} (the minimum is ${least:,.0f})"
+                    elif share < least:
+                        note = f"ℹ️ Your share would be only ${share:,.2f}, so the bot uses the minimum (${copy:,.2f})"
+            log.info(msg + (f" | {note[2:].strip()}" if note else ""))
+            self._news[coin] = (self._news[coin] + "\n\n" if coin in self._news else "") + text + (f"\n{note}" if note else "")
 
     def _describe(self, o: Order, mid: float) -> str:
         side = "BUY" if o.is_buy else "SELL"
         return f"{side} {o.size:g} {o.coin} (~${o.size * mid:,.2f}) [{o.reason}]"
+
+    def _plain(self, o: Order, mid: float) -> str:
+        """The order in plain words. Closing a SHORT is a BUY order, which reads wrong, so name the trade."""
+        side = ("LONG" if o.is_buy else "SHORT") if not o.reduce_only else ("SHORT" if o.is_buy else "LONG")
+        verb = {"open": "opened", "increase": "added to", "reduce": "reduced"}.get(o.reason, "closed")
+        return f"{verb} {o.coin} {side}, ${o.size * mid:,.2f} ({o.size:g} {o.coin})"
+
+    def _result(self, o: Order, mid: float) -> str:
+        """About what a close or reduce earned or lost, from the entry price at the last check."""
+        row = next((r for r in (self.snapshot or {}).get("mine", []) if r["coin"] == o.coin), None)
+        if not o.reduce_only or not row or not row["entry"]:
+            return ""
+        pnl = (mid - row["entry"]) * o.size * (1 if row["size"] > 0 else -1)
+        return f"\n💵 Result: about {'+' if pnl >= 0 else '-'}${abs(pnl):,.2f} {'profit' if pnl >= 0 else 'loss'}, before fees"
 
     def _close_owned(self, mine: dict[str, Position], mids: dict[str, float], reason: str) -> None:
         """Close every position the bot opened. What does not close (no fill inside the price limit,
@@ -1065,12 +1113,12 @@ class CopyTrader:
         try:
             left = sorted(c for c in parse_positions(self.venue.user_state(self.cfg.account_address)) if c in self.state.owned)
         except Exception as e:
-            self.notify(f"{what}: could not re-check positions ({type(e).__name__}). CHECK THE APP.")
+            self.notify(f"⚠️ **{what}: please check the app**\nThe bot could not re-check your trades ({type(e).__name__}).")
             return
         if left:
-            self.notify(f"{what}: these positions are STILL OPEN, close them in the app: {', '.join(left)}")
+            self.notify(f"⚠️ **{what}: STILL OPEN: {', '.join(left)}**\nPlease close them in the Hyperliquid app.")
         else:
-            self.notify(f"{what}: all of the bot's positions are closed.")
+            self.notify(f"✅ **{what}: all of the bot's trades are closed**")
 
     def _problem(self, coin: str, key: str, text: str) -> None:
         """Notify about a problem with a coin once per distinct problem (key), not on every retry."""
@@ -1084,11 +1132,11 @@ class CopyTrader:
         slip = self.cfg.slippage if slippage is None else slippage
         px = slippage_price(mid, o.is_buy, slip, a.sz_decimals)
         desc = f"{'BUY' if o.is_buy else 'SELL'} {o.size:g} {o.coin} (~${o.size * mid:,.2f}) limit {px:g}{' reduce-only' if o.reduce_only else ''} [{o.reason}]"
-        short = self._describe(o, mid)
+        plain = self._plain(o, mid)
 
         if self.cfg.dry_run:
             log.info("DRY RUN %s", desc)
-            self.notify(f"Would {short}")
+            self._tell(o.coin, f"📝 Practice mode, nothing sent: {plain}")
             cur = self.sim.get(o.coin)
             new = (cur.size if cur else 0.0) + (o.size if o.is_buy else -o.size)
             if abs(new) < 10 ** -(a.sz_decimals + 1):
@@ -1121,29 +1169,29 @@ class CopyTrader:
             elif "margin" in reason.lower():
                 hint = "\nNot enough free margin. Lower MAX_TOTAL_LEVERAGE or raise MAX_COIN_LEVERAGE."
             log.error("REJECTED %s: %s (retry in %.0fs)", desc, reason, delay)
-            self._problem(o.coin, "rejected:" + reason, f"REJECTED: {short}\nReason: {reason}{hint}\nRetrying with growing pauses (up to {COOLDOWN_MAX / 60:.0f} min); you are told again only if the reason changes.")
+            self._problem(o.coin, "rejected:" + reason, f"❌ **{o.coin}: your order was REJECTED**\nOrder: {plain}\nReason: {reason}{hint}\n\nThe bot keeps trying, at most {COOLDOWN_MAX / 60:.0f} minutes apart. You get a new message only if the reason changes.")
             return False
 
         if filled <= 0:
             log.warning("NOT FILLED %s: no price within %.2f%% of the mid, will retry next cycle", desc, slip * 100)
-            self._problem(o.coin, "not-filled", f"NOT FILLED: {short}. No price within {slip:.1%} of the market; retrying every cycle.")
+            self._problem(o.coin, "not-filled", f"⏳ **{o.coin}: your order did not go through yet**\nOrder: {plain}\nNo price within {slip:.1%} of the market. The bot keeps trying.")
             return False
         self._cooldown.pop((o.coin, o.reduce_only), None)
         self._last_problem.pop(o.coin, None)
         if filled < o.size:
             log.info("PARTIAL %s: filled %g, rest next cycle", desc, filled)
-            self.notify(f"PARTLY FILLED: {short}, got {filled:g}. Rest next cycle.")
+            self._tell(o.coin, f"⏳ You: {plain}. Only part is done so far (${filled * mid:,.2f}), the rest follows.")
             return False
         log.info("FILLED %s", desc)
-        self.notify(f"FILLED: {short}")
+        self._tell(o.coin, f"✅ You: {plain}{self._result(o, mid)}")
         return True
 
     def _emergency_stop(self, equity: float, mine: dict[str, Position], mids: dict[str, float]) -> None:
         level = self.stop_level() or 0.0
         log.critical("equity %.2f is below the stop-loss %.2f: stopping", equity, level)
         self.notify(
-            f"STOP-LOSS: account equity ${equity:,.2f} is below ${level:,.2f}. "
-            + ("Closing the bot's positions and stopping." if self.cfg.close_on_stop else "Stopping; positions left open.")
+            f"🛑 **STOP-LOSS**\nYour balance ${equity:,.2f} is below ${level:,.2f}.\n"
+            + ("The bot closes its trades and stops." if self.cfg.close_on_stop else "The bot stops. Your trades stay open.")
         )
         if self.cfg.close_on_stop:
             self._close_owned(mine, mids, "emergency stop")
@@ -1172,15 +1220,17 @@ class CopyTrader:
     def heartbeat_text(self) -> str:
         s = self.snapshot
         if s is None:
-            return "Daily check: bot is running, no data yet."
+            return "☀️ **Daily check**\nThe bot is running, no data yet."
         diff = s.get("profit")
         profit = "not known right now" if diff is None else f"{'+' if diff >= 0 else '-'}${abs(diff):,.2f}"
         lines = [
-            f"Daily check: bot is {'PAUSED' if self.paused else 'running'}.",
-            f"Equity ${s['my_equity']:,.2f} (profit since start {profit}, deposits not counted), {len(s['mine'])} open position(s).",
+            f"☀️ **Daily check: the bot is {'PAUSED' if self.paused else 'running'}**",
+            f"💰 Balance: ${s['my_equity']:,.2f}",
+            f"📈 Profit since start: {profit}",
+            f"📊 Open trades: {len(s['mine'])}",
         ]
         if self.agent_valid_until:
-            lines.append(f"API wallet valid until {_fmt_date(self.agent_valid_until)}.")
+            lines.append(f"🔑 API wallet valid until {_fmt_date(self.agent_valid_until)}")
         return "\n".join(lines)
 
     def run(self, stop_flag) -> None:
@@ -1196,7 +1246,7 @@ class CopyTrader:
                 delay = min(5 * 2**failures, 120)
                 log.warning("startup failed (%s: %s); retry in %.0fs", type(e).__name__, e, delay)
                 if failures == 3:
-                    self.notify(f"PROBLEM: cannot reach Hyperliquid at startup ({type(e).__name__}). Still retrying.")
+                    self.notify(f"⚠️ **Cannot reach Hyperliquid**\nThe bot is starting and keeps trying ({type(e).__name__}).")
                 self._sleep(delay, stop_flag)
         if stop_flag():
             return
@@ -1211,7 +1261,7 @@ class CopyTrader:
             " | PAUSED (send /resume)" if self.paused else "",
         )
         if self.paused:
-            self.notify("Note: the bot is PAUSED (from before the restart). Send /resume to copy again.")
+            self.notify("⏸ **Bot is PAUSED**\nIt was paused before the restart. Tap ▶️ Resume to copy again.")
         failures = 0
         last_heartbeat = time.monotonic()
         while not stop_flag():
@@ -1219,7 +1269,7 @@ class CopyTrader:
                 self._last_step_at = time.monotonic()
                 self.step()
                 if failures >= 3:
-                    self.notify(f"Working again after {failures} failed checks.")
+                    self.notify(f"✅ **Working again**\n{failures} checks had failed before.")
                 failures = 0
                 delay = self.cfg.poll_seconds
             except SystemExit:
@@ -1231,7 +1281,7 @@ class CopyTrader:
                 if failures == 1 or failures % 10 == 0:
                     log.debug("details", exc_info=True)
                 if failures == 3 or failures % 30 == 0:
-                    self.notify(f"PROBLEM: {failures} checks in a row failed ({type(e).__name__}: {str(e)[:200]}). Still retrying.")
+                    self.notify(f"⚠️ **Connection problem**\n{failures} checks in a row failed. The bot keeps trying, and your stop orders on Hyperliquid stay active.\n\nDetail: {type(e).__name__}: {' '.join(re.sub(r'<[^>]*>', ' ', str(e)).split())[:120]}")
             if time.monotonic() - last_heartbeat > HEARTBEAT_SECONDS:
                 last_heartbeat = time.monotonic()
                 self.notify(self.heartbeat_text())

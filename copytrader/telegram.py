@@ -5,6 +5,7 @@ Only messages from TELEGRAM_CHAT_ID are obeyed; everyone else is ignored.
 
 from __future__ import annotations
 
+import html
 import logging
 import queue
 import re
@@ -23,12 +24,16 @@ log = logging.getLogger("copytrader.telegram")
 MAX_LEN = 4000  # Telegram's limit is 4096 characters
 CLOCK_SLACK_SECONDS = 30  # a command dated earlier than the bot's start minus this was sent while it was off
 
-HELP = """Use the buttons at the bottom of the chat:
-💰 Status - balance, profit, running or paused
-📊 Positions - your positions and the target's, with PnL
-⏸ Pause - stop placing new orders (still watches the target)
-▶️ Resume - start copying again
-🛑 Close all - close the bot's positions and pause (asks first)
+HELP = """❓ **What the buttons do**
+
+💰 **Status**: your balance and profit
+📊 **Positions**: your trades and the trader's
+⏸ **Pause**: stop copying, your trades stay open
+▶️ **Resume**: start copying again
+🛑 **Close all**: close your trades and pause (asks first)
+
+⬆️ **LONG** earns when the price goes up
+⬇️ **SHORT** earns when the price goes down
 
 The same work as commands: /status /positions /pause /resume /closeall /help"""
 
@@ -102,7 +107,13 @@ class Telegram:
             log.warning("telegram outbox full, dropping a message")
 
     def _post(self, text: str, markup: dict, http_timeout: float = 20) -> None:
-        self._call("sendMessage", http_timeout=http_timeout, chat_id=self.chat_id, text=text, disable_web_page_preview=True, reply_markup=markup)
+        params = dict(http_timeout=http_timeout, chat_id=self.chat_id, disable_web_page_preview=True, reply_markup=markup)
+        try:
+            self._call("sendMessage", text=_to_html(text), parse_mode="HTML", **params)
+        except TelegramError as e:
+            if "parse entities" not in str(e):
+                raise
+            self._call("sendMessage", text=text.replace("**", ""), **params)  # plain text is better than no message
 
     def _sender(self) -> None:
         while True:
@@ -246,6 +257,11 @@ class Telegram:
                 t.join(flush_seconds)
 
 
+def _to_html(text: str) -> str:
+    """**bold** becomes bold. Everything else is escaped, so an error text with < or & cannot break a message."""
+    return re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", html.escape(text, quote=False))
+
+
 # ---- commands ---------------------------------------------------------------
 
 
@@ -263,36 +279,31 @@ def _price(x: float) -> str:
     return f"${x:.8f}".rstrip("0").rstrip(".")
 
 
-def _pos_lines(rows: list[dict[str, Any]], show_pnl: bool, not_copied: dict[str, str] | None = None) -> list[str]:
-    """Positions in plain words, one labelled line per detail. Direction is shown with arrows and
-    words, and profit with + / - signs, never by colour alone."""
+def _pos_lines(rows: list[dict[str, Any]], show_pnl: bool, balance: float, whose: str, not_copied: dict[str, str] | None = None) -> list[str]:
+    """Trades in plain words, one detail per line. Direction is shown with arrows and words, and
+    profit with + / - signs, never by colour alone."""
     if not rows:
-        return ["None right now."]
+        return ["No open trades."]
     out: list[str] = []
     for r in sorted(rows, key=lambda r: -abs(r["value"])):
-        size = abs(r["size"])
-        long = r["size"] > 0
-        now = abs(r["value"]) / size if size else 0.0
-        out.append(f"{'⬆' if long else '⬇'} {r['coin']}: {'LONG (betting the price goes UP)' if long else 'SHORT (betting the price goes DOWN)'}")
-        out.append(f"   Amount: {size:,.6g} {r['coin']} = ${abs(r['value']):,.2f}")
-        if r["entry"]:
-            out.append(f"   Bought at: {_price(r['entry'])} · Now: {_price(now)}")
-        mode = "only the money in this trade can be lost" if r["mode"] == "isolated" else "backed by the whole account"
-        out.append(f"   Leverage: {r['leverage']}x ({mode})")
+        size, value, long = abs(r["size"]), abs(r["value"]), r["size"] > 0
+        out += ["", f"{'⬆️' if long else '⬇️'} **{r['coin']} {'LONG' if long else 'SHORT'}** (earns when the price goes {'up' if long else 'down'})"]
         if show_pnl:
             cost = r["entry"] * size
             pct = f" ({r['upnl'] / cost * 100:+.1f}%)" if cost else ""
-            out.append(f"   Profit so far: {_money(r['upnl'])}{pct}{'' if r['upnl'] >= 0 else '  (a loss)'}")
+            out.append(f"{'Profit' if r['upnl'] >= 0 else 'Loss'}: **{_money(r['upnl'])}**{pct}")
+        out.append(f"Size: ${value:,.2f} ({size:,.6g} {r['coin']})")
+        if r["entry"]:
+            out.append(f"Price: {_price(r['entry'])} → {_price(value / size if size else 0.0)} now")
+        if balance > 0:
+            out.append(f"Trade size is {value / balance:.0%} of {whose} balance")
         if not_copied and r["coin"] in not_copied:
-            out.append(f"   ⏸ {not_copied[r['coin']]}")
-        out.append("")
+            out.append(f"⏸ {not_copied[r['coin']]}")
     if len(rows) > 1:
-        total = f"Total: {len(rows)} positions worth ${sum(abs(r['value']) for r in rows):,.2f}"
+        total = f"**Total: ${sum(abs(r['value']) for r in rows):,.2f}** in {len(rows)} trades"
         if show_pnl:
-            total += f" · profit so far {_money(sum(r['upnl'] for r in rows))}"
-        out.append(total)
-    elif out and out[-1] == "":
-        out.pop()
+            total += f", {_money(sum(r['upnl'] for r in rows))}"
+        out += ["", total]
     return out
 
 
@@ -320,73 +331,77 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
             live = not snap["dry_run"]
             mine = snap["mine"]
             lines = [
-                f"{'⏸ PAUSED' if bot.paused else '▶️ RUNNING'} · {'LIVE' if live else 'DRY RUN (no real orders)'}",
+                f"{'⏸ **PAUSED**' if bot.paused else '▶️ **RUNNING**'} · {'LIVE, real money' if live else 'DRY RUN (no real orders)'}",
                 "",
-                f"💰 Balance: ${snap['my_equity']:,.2f}",
+                f"💰 **Balance: ${snap['my_equity']:,.2f}**",
             ]
             if snap.get("profit") is not None:
-                lines.append(f"📈 Profit since bot start: {_money(snap['profit'])}")
+                lines.append(f"📈 Profit since start: **{_money(snap['profit'])}**")
                 if abs(snap.get("net_deposits") or 0) >= 0.01:
-                    lines.append(f"💵 You added since start: {_money(snap['net_deposits'])} (not counted as profit)")
+                    lines.append(f"💵 Money you {'added' if snap['net_deposits'] > 0 else 'took out'}: ${abs(snap['net_deposits']):,.2f} (not counted as profit)")
             elif snap.get("start_equity"):
-                lines.append("📈 Profit since bot start: checking deposits/withdrawals, ask again in a few seconds")
-            pos = f"📊 Open positions: {len(mine)}"
-            if mine:
-                pos += f" · worth ${sum(abs(r['value']) for r in mine):,.2f}"
-                if live:
-                    pos += f" · PnL {_money(sum(r['upnl'] for r in mine))}"
-            lines.append(pos)
+                lines.append("📈 Profit since start: checking, ask again in a few seconds")
             level = bot.stop_level()
             if level:
                 how = f" (after losing {bot.cfg.stop_loss_pct:.0%} of what you put in)" if bot.cfg.stop_loss_pct > 0 and level != bot.cfg.stop_equity_usd else ""
                 lines.append(f"🛑 Stop-loss at: ${level:,.2f}{how}")
-            lines += ["", f"🎯 Target: ${snap['target_equity']:,.0f} · {len(snap['target'])} position(s) · you copy {snap['ratio']:.6f}x"]
-            for c, px in sorted((snap.get("stops") or {}).items()):
-                lines.append(f"🛡 {c} backup stop on the exchange: {_price(px)} (works even if the bot is off)")
-            for c in sorted(snap.get("hold") or {}):
-                lines.append(f"✋ {c}: your copy is not exactly the target's share. Keeping its size until they trade, or for up to {bot.cfg.hold_hours:g} hours")
+            lines += ["", f"📊 **Your open trades: {len(mine)}**"]
+            stops, hold = snap.get("stops") or {}, snap.get("hold") or {}
+            for r in sorted(mine, key=lambda r: -abs(r["value"])):
+                pnl = f" · {_money(r['upnl'])}" if live else ""
+                lines.append(f"{'⬆️' if r['size'] > 0 else '⬇️'} {r['coin']} {'LONG' if r['size'] > 0 else 'SHORT'} · ${abs(r['value']):,.2f}{pnl}")
+                if r["coin"] in stops:
+                    lines.append(f"🛡 Backup stop at {_price(stops[r['coin']])} (works even if the bot is off)")
+                if r["coin"] in hold:
+                    lines.append(f"✋ Not exactly the trader's share. Size stays until they trade, or for up to {bot.cfg.hold_hours:g} hours")
+            lines += [
+                "",
+                f"🎯 **Trader you copy:** {bot.cfg.target_address[:6]}…{bot.cfg.target_address[-4:]}",
+                f"Balance ${snap['target_equity']:,.0f} · open trades: {len(snap['target'])}",
+                f"You copy at {bot.cfg.multiplier:.0%} of their share",
+            ]
             if snap["ignored"]:
-                lines.append("⏳ Waiting for target's next trade in: " + ", ".join(sorted(snap["ignored"])))
+                lines.append("⏳ Waiting for their next new trade in: " + ", ".join(sorted(snap["ignored"])))
+            lines.append("")
             vu = snap.get("agent_valid_until")
             if vu:
                 days = (vu / 1000 - time.time()) / 86400
-                lines.append(f"🔑 API wallet valid until {datetime.fromtimestamp(vu / 1000).strftime('%Y-%m-%d')} ({days:.0f} days left)")
+                lines.append(f"🔑 API wallet valid until {datetime.fromtimestamp(vu / 1000).strftime('%Y-%m-%d')} ({days:.0f} days)")
             elif vu == 0:
-                lines.append("🔑 API wallet: NOT AUTHORIZED or EXPIRED. Create a new one!")
+                lines.append("🔑 **API wallet: NOT AUTHORIZED or EXPIRED. Create a new one!**")
             for coin, secs in sorted((snap.get("cooldown") or {}).items()):
-                lines.append(f"⚠️ {coin}: last order was rejected, retrying in {secs / 60:.0f} min")
-            lines.append(f"🕒 Last check: {datetime.fromtimestamp(snap['time']).strftime('%H:%M:%S')} ({age:.0f}s ago)")
+                lines.append(f"⚠️ {coin}: last order was rejected, trying again in {secs / 60:.0f} min")
+            lines.append(f"🕒 Checked {age:.0f} seconds ago")
             if age > max(120, bot.cfg.poll_seconds * 6):
-                lines.append("⚠️ No successful check for a while. Network or API problem?")
+                lines.append("⚠️ **No successful check for a while.** Network or API problem?")
             return "\n".join(lines)
 
         if cmd == "/positions":
             if snap is None:
                 return "Starting up, no data yet. Try again in a few seconds."
-            skipped = {c: "Not copied: it was already open when the bot started. The bot copies this coin from the target's next new trade."
-                       for c in snap.get("ignored") or {}}
+            skipped = {c: "Not copied: this trade is from before the bot started" for c in snap.get("ignored") or {}}
             return "\n".join(
                 [
-                    "📊 YOUR positions (opened by the bot)",
-                    *_pos_lines(snap["mine"], not snap["dry_run"]),
+                    "📊 **YOUR TRADES**",
+                    *_pos_lines(snap["mine"], not snap["dry_run"], snap["my_equity"], "your"),
                     "",
                     "━━━━━━━━━━━━",
-                    "🎯 TARGET positions (the trader you copy)",
-                    *_pos_lines(snap["target"], True, skipped),
+                    "🎯 **THE TRADER'S TRADES**",
+                    *_pos_lines(snap["target"], True, snap["target_equity"], "their", skipped),
                 ]
             )
 
         if cmd == "/pause":
             if bot.paused:
-                return "Already paused."
+                return "⏸ Already paused."
             bot.paused = True
-            return "⏸ PAUSED. No new orders will be sent; your open positions stay open. Tap ▶️ Resume to continue."
+            return "⏸ **PAUSED**\nThe bot sends no new orders. Your open trades stay open, and it will not close them when the trader does.\n\nTap ▶️ Resume to continue."
 
         if cmd == "/resume":
             if not bot.paused:
-                return "Already running."
+                return "▶️ Already running."
             bot.paused = False
-            return "▶️ RESUMED. On the next check the bot will match the target again (this may trade right away)."
+            return "▶️ **RESUMED**\nThe bot copies the trader again. This may trade right away."
 
         if cmd == "/closeall":
             if args[:1] != ["confirm"]:
@@ -399,12 +414,12 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
                     ]
                 }
                 return (
-                    "This closes ALL positions the bot opened (at market price) and pauses the bot.\n"
-                    f"Are you sure? (The button works for {CLOSEALL_BUTTON_SECONDS // 60} minutes; or send /closeall confirm)",
+                    "🛑 **Close all trades?**\nThis closes ALL trades the bot opened, at the market price, and pauses the bot.\n\n"
+                    f"The button works for {CLOSEALL_BUTTON_SECONDS // 60} minutes. You can also send /closeall confirm",
                     buttons,
                 )
             bot.close_all_requested = True
-            return "Closing the bot's positions on the next check (within a few seconds)..."
+            return "⏳ Closing your trades now. This takes a few seconds..."
 
         return "Unknown command. Use the buttons below, or send /help"
 
