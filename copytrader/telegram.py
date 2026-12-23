@@ -296,13 +296,16 @@ def _pos_lines(rows: list[dict[str, Any]], show_pnl: bool, balance: float, whose
         if r["entry"]:
             out.append(f"Price: {_price(r['entry'])} → {_price(value / size if size else 0.0)} now")
         if balance > 0:
-            out.append(f"Trade size is {value / balance:.0%} of {whose} balance")
+            out.append(f"Leverage: **{value / balance:.2f}x** real (trade is {value / balance:.0%} of {whose} balance)")
+        out.append(f"Leverage setting: {r['leverage']}x")
         if not_copied and r["coin"] in not_copied:
             out.append(f"⏸ {not_copied[r['coin']]}")
     if len(rows) > 1:
         total = f"**Total: ${sum(abs(r['value']) for r in rows):,.2f}** in {len(rows)} trades"
         if show_pnl:
             total += f", {_money(sum(r['upnl'] for r in rows))}"
+        if balance > 0:
+            total += f"\nReal leverage of all trades: **{sum(abs(r['value']) for r in rows) / balance:.2f}x**"
         out += ["", total]
     return out
 
@@ -346,7 +349,7 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
                 how = f" (after losing {bot.cfg.stop_loss_pct:.0%} of what you put in)" if bot.cfg.stop_loss_pct > 0 and level != bot.cfg.stop_equity_usd else ""
                 lines.append(f"🛑 Stop-loss at: ${level:,.2f}{how}")
             lines += ["", f"📊 **Your open trades: {len(mine)}**"]
-            stops, hold = snap.get("stops") or {}, snap.get("hold") or {}
+            stops, hold, share = snap.get("stops") or {}, snap.get("hold") or {}, snap.get("share") or {}
             for r in sorted(mine, key=lambda r: -abs(r["value"])):
                 pnl = f" · {_money(r['upnl'])}" if live else ""
                 lines.append(f"{'⬆️' if r['size'] > 0 else '⬇️'} {r['coin']} {'LONG' if r['size'] > 0 else 'SHORT'} · ${abs(r['value']):,.2f}{pnl}")
@@ -354,6 +357,8 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
                     lines.append(f"🛡 Backup stop at {_price(stops[r['coin']])} (works even if the bot is off)")
                 if r["coin"] in hold:
                     lines.append(f"✋ Not exactly the trader's share. Size stays until they trade, or for up to {bot.cfg.hold_hours:g} hours")
+                elif r["coin"] in share:
+                    lines.append("💵 Opened before you added money, so it did not grow with it")
             lines += [
                 "",
                 f"🎯 **Trader you copy:** {bot.cfg.target_address[:6]}…{bot.cfg.target_address[-4:]}",

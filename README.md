@@ -24,6 +24,8 @@ can't leave you out of sync: the next check fixes it.
   `/status` shows the date.
 - **Copies trades, not deposits:** when the target only deposits or withdraws, the bot keeps your position for up to
   `BALANCE_CHANGE_WAIT_HOURS` (24) instead of selling or buying. Their own sells and closes are copied at once.
+- **Your deposits do not grow open trades:** the new money is used only for what the target opens or adds after it.
+  Your withdrawals make open copies smaller at once if they are above their share of what is left.
 - **Backup stop on the exchange:** `EXCHANGE_STOP=true` keeps a reduce-only stop order on Hyperliquid just past the
   stop-loss, so it works even if the bot or server is down. A fast market can still fill it at a worse price.
 - **Margin cap:** at most `MAX_MARGIN_PCT` (70%) of your balance is used as margin, whatever leverage the target uses.
@@ -121,3 +123,11 @@ no balance). Exit codes: 0 stopped by you, 1 crashed, 2 stop-loss, 3 needs your 
 - Don't trade the copied coins by hand on the same account while the bot runs.
 - `STOP_LOSS_PCT=0.25` stops the bot after a 25% loss and follows your deposits and withdrawals by itself.
 - The target's past results don't promise future ones. Only use money you can afford to lose.
+
+## License
+
+Copyright (C) 2026 shirzady1934
+
+This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public
+License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed WITHOUT ANY WARRANTY; see [LICENSE](LICENSE). You trade at your own risk.

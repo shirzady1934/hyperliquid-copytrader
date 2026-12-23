@@ -1437,14 +1437,98 @@ def test_wait_survives_restart_and_ends_after_24_hours(tmp_path):
     assert v.pos[ME]["BTC"] == pytest.approx(0.06, rel=1e-2)
 
 
-def test_your_own_deposit_and_new_copy_size_apply_at_once(tmp_path):
+def _deposit(v, c, amount, balance):
+    """Put money in (or take it out): it shows in the ledger and in the balance."""
+    row = _send(c.t * 1000 + 1_000, OTHER, ME, amount) if amount > 0 else _send(c.t * 1000 + 1_000, ME, OTHER, -amount)
+    v.ledger_rows = [*v.ledger_rows, row]; v.equity[ME] = balance
+
+
+def test_your_deposit_does_not_grow_an_open_copy(tmp_path):
+    v, bot, inbox, c = _all_in(tmp_path)
+    _deposit(v, c, 6_000.0, 12_000.0)
+    for _ in range(30): _run(bot, c, 3600)  # also not after the 24 hours
+    assert v.orders == [] and v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-3)
+    assert sum("You added $6,000.00" in m for m in inbox.msgs) == 1
+
+
+def test_after_your_deposit_only_what_the_target_adds_uses_the_new_money(tmp_path):
     v, bot, _, c = _all_in(tmp_path)
-    v.ledger_rows = [_send(NOW * 1000 + 30_000, OTHER, ME, 6_000.0)]; v.equity[ME] = 12_000.0
-    _run(bot, c); _run(bot, c)
+    _deposit(v, c, 6_000.0, 12_000.0); _run(bot, c); _run(bot, c)
+    _unified(v, 1_000_000.0, 50.0); _run(bot, c); _run(bot, c)  # +10 BTC; full share of 10 BTC is now 0.06
+    assert v.pos[ME]["BTC"] == pytest.approx(0.18, rel=1e-2)
+    _unified(v, 1_000_000.0, 25.0); _run(bot, c); _run(bot, c)  # sells half: so do we
+    assert v.pos[ME]["BTC"] == pytest.approx(0.09, rel=1e-2)
+    _unified(v, 1_000_000.0, 0); _run(bot, c); _run(bot, c)
+    assert "BTC" not in v.pos[ME] and bot.state.share == {}
+    _unified(v, 1_000_000.0, 40.0); _run(bot, c)  # the next trade uses all the money
     assert v.pos[ME]["BTC"] == pytest.approx(0.24, rel=1e-2)
+
+
+def test_a_flip_after_your_deposit_uses_the_full_balance(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)
+    _deposit(v, c, 6_000.0, 12_000.0); _run(bot, c); _run(bot, c)
+    v.pos[TARGET] = {"BTC": -40.0}; _run(bot, c); _run(bot, c)
+    assert v.pos[ME]["BTC"] == pytest.approx(-0.24, rel=1e-2)
+
+
+def test_deposit_while_the_bot_is_off_and_restart_after_it(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)
+    _deposit(v, c, 6_000.0, 12_000.0); c.t += 600
+    for _ in range(2):
+        bot = CopyTrader(bot.cfg, v, clock=c); bot.start()
+        for _ in range(30): _run(bot, c, 3600)
+        assert v.orders == [] and bot.state.share["BTC"][0] == pytest.approx(0.5, rel=1e-2)
+
+
+def test_taking_the_deposit_out_again_changes_nothing(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)
+    _deposit(v, c, 6_000.0, 12_000.0); _run(bot, c); _run(bot, c)
+    _deposit(v, c, -3_000.0, 9_000.0); _run(bot, c); _run(bot, c)
+    _deposit(v, c, -3_000.0, 6_000.0)
+    for _ in range(30): _run(bot, c, 3600)
+    assert v.orders == []
+    _deposit(v, c, -3_000.0, 3_000.0); _run(bot, c); _run(bot, c)  # now above our share: smaller at once
+    assert v.pos[ME]["BTC"] == pytest.approx(0.06, rel=1e-2)
+
+
+@pytest.mark.parametrize("ledger_first", [True, False])
+def test_deposit_that_shows_in_two_steps_does_not_grow_the_copy(tmp_path, ledger_first):
+    v, bot, _, c = _all_in(tmp_path)
+    row = _send(c.t * 1000 + 1_000, OTHER, ME, 6_000.0)
+    if ledger_first: v.ledger_rows = [row]
+    else: v.equity[ME] = 12_000.0
+    _run(bot, c, 31)
+    _unified(v, 1_000_000.0, 50.0); _run(bot, c, 2)  # the target adds at the worst moment
+    assert v.orders == []
+    v.ledger_rows = [row]; v.equity[ME] = 12_000.0
+    for _ in range(30): _run(bot, c, 3600)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.18, rel=1e-2)
+
+
+def test_many_small_deposits_add_up(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)
+    for i in range(1, 31):
+        _deposit(v, c, 100.0, 6_000.0 + 100.0 * i)
+        for _ in range(3): _run(bot, c, 1800)
+    for _ in range(30): _run(bot, c, 3600)
+    assert v.orders == []
+
+
+def test_unreadable_ledger_delays_adds_only_for_a_minute(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)
+    def broken(*a): raise ConnectionError("down")
+    v.ledger = broken; v.equity[ME] = 6_300.0
+    _unified(v, 1_000_000.0, 60.0); _run(bot, c, 31)
+    assert v.orders == []
+    for _ in range(8): _run(bot, c)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.06 * 6.3 / 6 * 3, rel=2e-2)
+
+
+def test_new_copy_size_applies_at_once(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)
     half = CopyTrader(dataclasses.replace(bot.cfg, multiplier=0.25), v, clock=c)
     half.start(); _run(half, c)
-    assert v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-2)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.06, rel=1e-2)
 
 
 def test_one_empty_answer_does_not_close_a_real_one_does(tmp_path):
@@ -1600,7 +1684,9 @@ def test_positions_and_result_show_real_numbers(tmp_path):
     row = {"coin": "BTC", "size": -0.00816, "entry": 47054.2, "value": 381.20, "upnl": 2.76, "leverage": 3, "mode": "cross"}
     text = "\n".join(_pos_lines([row], True, 1074.62, "your"))
     assert "**BTC SHORT** (earns when the price goes down)" in text and "Profit: **+$2.76** (+0.7%)" in text
-    assert "Price: $47,054.20 → $46,715.69 now" in text and "Trade size is 35% of your balance" in text
+    assert "Price: $47,054.20 → $46,715.69 now" in text and "Leverage: **0.35x** real (trade is 35% of your balance)\nLeverage setting: 3x" in text
+    both = "\n".join(_pos_lines([row, {**row, "coin": "ETH"}], True, 1074.62, "their"))
+    assert "Real leverage of all trades: **0.71x**" in both and "of their balance" in both
     assert "Loss: **-$5.00**" in "\n".join(_pos_lines([{**row, "upnl": -5.0}], True, 1074.62, "your"))
     bot, _ = live_bot(tmp_path, FakeVenue()); bot.snapshot = {"mine": [row]}
     from copytrader.logic import Order
