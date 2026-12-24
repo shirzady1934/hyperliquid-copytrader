@@ -58,9 +58,11 @@ def slippage_price(mid: float, is_buy: bool, slippage: float, sz_decimals: int) 
     return round_price(px, sz_decimals)
 
 
-def net_perp_flows(ledger: list[dict], address: str, since_ms: float) -> float:
+def net_perp_flows(ledger: list[dict], address: str, since_ms: float, unified: bool = False) -> float:
     """Money the owner moved into (+) or out of (-) the Perps balance since `since_ms`:
     deposits, withdrawals, transfers between wallets and between Spot and Perps.
+    With `unified` (unified or portfolio margin mode) Spot and Perps are one balance: USDC sent from or
+    to another wallet counts whichever side it uses, and the owner's own moves between them do not.
     Trading results and funding are not in this ledger, so they stay counted as profit."""
     me = address.lower()
     total = 0.0
@@ -76,21 +78,28 @@ def net_perp_flows(ledger: list[dict], address: str, since_ms: float) -> float:
         elif kind == "withdraw":
             total -= float(d.get("usdc", 0)) + float(d.get("fee", 0))
         elif kind == "accountClassTransfer":
-            total += float(d.get("usdc", 0)) * (1 if d.get("toPerp") else -1)
+            if not unified:
+                total += float(d.get("usdc", 0)) * (1 if d.get("toPerp") else -1)
         elif kind in ("internalTransfer", "subAccountTransfer"):
             amt = float(d.get("usdc", 0))
             if dst == me and src != me:
                 total += amt
             elif src == me and dst != me:
                 total -= amt + float(d.get("fee", 0))
-        elif kind == "send" and d.get("token") == "USDC":
+        elif kind in ("send", "spotTransfer") and d.get("token") == "USDC":
             amt = float(d.get("usdcValue") or d.get("amount") or 0)
-            into_perps = dst == me and (d.get("destinationDex") or "") == ""
-            out_of_perps = src == me and (d.get("sourceDex") or "") == ""
+            if unified:
+                into_perps, out_of_perps = dst == me, src == me
+            elif kind == "spotTransfer":
+                continue  # Spot only: not in the Perps balance
+            else:
+                into_perps = dst == me and (d.get("destinationDex") or "") == ""
+                out_of_perps = src == me and (d.get("sourceDex") or "") == ""
             if into_perps and not out_of_perps:
                 total += amt
             elif out_of_perps and not into_perps:
-                total -= amt + (float(d.get("fee", 0)) if d.get("feeToken") == "USDC" else 0.0)
+                fee_token = d.get("feeToken") or ("USDC" if kind == "spotTransfer" else "")
+                total -= amt + (float(d.get("fee", 0)) if fee_token == "USDC" else 0.0)
         elif kind == "vaultDeposit":
             total -= float(d.get("usdc", 0))
         elif kind == "vaultWithdraw":

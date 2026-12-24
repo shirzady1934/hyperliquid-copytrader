@@ -151,7 +151,7 @@ def main() -> int:
         log.exception("unexpected error, stopping")
         bot.notify(
             f"❌ **Bot CRASHED**\n{type(e).__name__}: {str(e)[:300]}\n\n"
-            "If it runs as the systemd service it restarts in 30 s; if you started it by hand, start it again."
+            "If it runs as the systemd service it restarts in 30 s (at most 5 times in 15 minutes); if you started it by hand, start it again."
         )
         code = 1
     finally:

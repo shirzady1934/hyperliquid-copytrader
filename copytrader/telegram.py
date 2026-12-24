@@ -129,7 +129,12 @@ class Telegram:
                     wait = min(2**attempt * 2, 30)
                     log.warning("telegram send failed (%s), retry in %ss", e, wait)
                     if self._stop.wait(wait) and attempt >= 1:
-                        break
+                        break  # shutting down: one more try was made, do not hold up the exit
+                except Exception:  # never let one message stop every later one
+                    log.exception("telegram: could not send a message")
+                    break
+            else:
+                log.error("telegram: dropped a message after 5 tries")
             time.sleep(0.05)  # stay far under Telegram's rate limit
 
     # ---- receiving commands ----------------------------------------------
@@ -202,10 +207,21 @@ class Telegram:
                 self._stop.wait(wait)
                 continue
             old: list[str] = []
+            if not isinstance(updates, list):
+                log.warning("telegram: unexpected getUpdates reply %r", type(updates).__name__)
+                self._stop.wait(5)
+                continue
             for u in updates:
-                offset = u["update_id"] + 1
+                try:
+                    offset = u["update_id"] + 1
+                except (TypeError, KeyError):
+                    log.warning("telegram: skipped an update with no id")
+                    continue
                 if "callback_query" in u:
-                    self._on_button(handle, u["callback_query"])
+                    try:
+                        self._on_button(handle, u["callback_query"])
+                    except Exception:  # one odd update must not stop all commands until a restart
+                        log.exception("telegram: button failed")
                     continue
                 msg = u.get("message") or {}
                 chat = str((msg.get("chat") or {}).get("id", ""))
@@ -406,6 +422,7 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
             if not bot.paused:
                 return "▶️ Already running."
             bot.paused = False
+            bot.wake.set()  # act now, not at the next check (which can be up to POLL_SECONDS away)
             return "▶️ **RESUMED**\nThe bot copies the trader again. This may trade right away."
 
         if cmd == "/closeall":
@@ -424,6 +441,7 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
                     buttons,
                 )
             bot.close_all_requested = True
+            bot.wake.set()
             return "⏳ Closing your trades now. This takes a few seconds..."
 
         return "Unknown command. Use the buttons below, or send /help"

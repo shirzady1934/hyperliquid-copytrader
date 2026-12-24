@@ -167,16 +167,21 @@ def load_config(env_file: Path) -> tuple[Config, list[str]]:
     if dry_run and not account and _float("COPY_CAPITAL_USD", 0.0, 0.0) <= 0:
         raise ConfigError("in dry run, set HL_ACCOUNT_ADDRESS or COPY_CAPITAL_USD so the bot knows your account size")
 
+    def _whole(name: str, v: float) -> int:
+        if v != int(v):
+            raise ConfigError(f"{name} must be a whole number, got {v:g}")
+        return int(v)
+
     cfg = Config(
         secret_key=key,
         account_address=account,
         target_address=target,
         testnet=network == "testnet",
         dry_run=dry_run,
-        multiplier=_float("COPY_MULTIPLIER", 1.0, 0.0, 10.0),
+        multiplier=_float("COPY_MULTIPLIER", 1.0, 0.01, 10.0),
         capital_usd=_float("COPY_CAPITAL_USD", 0.0, 0.0),
         max_total_leverage=_float("MAX_TOTAL_LEVERAGE", 3.0, 0.1, 50.0),
-        max_coin_leverage=int(_float("MAX_COIN_LEVERAGE", 5, 1, 50)),
+        max_coin_leverage=_whole("MAX_COIN_LEVERAGE", _float("MAX_COIN_LEVERAGE", 5, 1, 50)),
         max_coin_notional=_float("MAX_COIN_NOTIONAL_USD", 0.0, 0.0),
         min_order_usd=_float("MIN_ORDER_USD", 11.0, 10.0),
         rebalance_threshold=_float("REBALANCE_THRESHOLD", 0.10, 0.0, 1.0),
@@ -200,4 +205,7 @@ def load_config(env_file: Path) -> tuple[Config, list[str]]:
         max_margin_pct=_float("MAX_MARGIN_PCT", 0.70, 0.0, 1.0),
         exchange_stop=_bool("EXCHANGE_STOP", True),
     )
+    if cfg.min_order_usd * (1 - cfg.slippage) < 10.0:
+        # A sell goes out at mid * (1 - SLIPPAGE): below $10 there, Hyperliquid refuses it.
+        raise ConfigError(f"MIN_ORDER_USD must be at least {10.0 / (1 - cfg.slippage):.2f} with SLIPPAGE={cfg.slippage:g}")
     return cfg, warnings

@@ -38,6 +38,8 @@ HEARTBEAT_SECONDS = 24 * 3600
 # used by open positions, so it says nothing about how much money the trader has.
 UNIFIED_MODES = frozenset({"unifiedAccount", "portfolioMargin"})
 ACCOUNT_MODE_SECONDS = 300
+MODE_SWITCH_MOVE = 0.05  # a balance jump this big between two checks may be a mode switch: re-read the mode
+MODE_RECHECK_GAP = 30.0  # seconds: at most one such re-read per account in this time (each costs weight 20)
 STOP_CONFIRMATIONS = 2  # equity must read below the stop this many cycles in a row
 CONFIRM_PAUSE = 1.0  # seconds before re-reading the target when a position we copy seems to be gone
 EQUITY_DROP = 0.5  # the target's balance fell below this fraction of the last one: wait for a second reading
@@ -52,6 +54,8 @@ STOP_VERIFY_SECONDS = 300.0
 STOP_RETRY_SECONDS = 60.0
 STOP_CONFIRM_GAP = 5.0  # seconds: the live feed can make checks 1 s apart, too close to call two readings
 COOLDOWN_START, COOLDOWN_MAX = 60.0, 1800.0
+LEDGER_PAGE_ROWS = 500  # the fewest rows a full answer of the ledger can have (time-range answers are capped)
+LEDGER_MAX_PAGES = 50
 FLOWS_REFRESH_SECONDS = 30  # how often deposits/withdrawals are re-read for the profit figure
 FLOWS_JUMP = 0.02  # equity moved this much since that read (a deposit?): read them again soon, hide profit meanwhile
 FLOWS_MIN_GAP = 5.0  # seconds between those extra reads
@@ -162,7 +166,21 @@ class HyperliquidVenue:
         return {k: float(v) for k, v in self.info.all_mids().items()}
 
     def ledger(self, address: str, start_ms: int) -> list[dict[str, Any]]:
-        return self.info.post("/info", {"type": "userNonFundingLedgerUpdates", "user": address, "startTime": int(start_ms)}) or []
+        """All deposit/withdrawal rows since start_ms. The exchange sends a limited number of rows per answer,
+        oldest first: ask again from the last row's time until a short answer comes back."""
+        rows: list[dict[str, Any]] = []
+        seen: set[tuple] = set()
+        start = int(start_ms)
+        for _ in range(LEDGER_MAX_PAGES):
+            page = self.info.post("/info", {"type": "userNonFundingLedgerUpdates", "user": address, "startTime": start}) or []
+            new = [e for e in page if (e.get("time"), e.get("hash"), json.dumps(e.get("delta"), sort_keys=True)) not in seen]
+            for e in new:
+                seen.add((e.get("time"), e.get("hash"), json.dumps(e.get("delta"), sort_keys=True)))
+            rows += new
+            if len(page) < LEDGER_PAGE_ROWS or not new:
+                return rows
+            start = int(max(float(e.get("time", 0)) for e in page))  # same ms again: rows there may be cut off
+        raise RuntimeError(f"more than {LEDGER_MAX_PAGES} pages of deposits/withdrawals")
 
     def _exchange_for(self, coin: str):
         """The SDK's Exchange keeps the coin list from when it was built. For a coin listed since,
@@ -274,6 +292,10 @@ class State:
     # coin -> [part of the full share we hold (0 to 1), target's size it belongs to]. Only for copies opened
     # before you added money: they do not grow with it. No entry = full share.
     share: dict[str, list[float]] = field(default_factory=dict)
+    # After your account mode changed, deposits/withdrawals before `flows_from_ms` count as `flows_offset`
+    # (read in the old mode, plus the change in how the balance is measured), and only later rows are read again.
+    flows_offset: float = 0.0
+    flows_from_ms: float = 0.0  # 0 = no mode change: read everything since start_ms
 
     @classmethod
     def load(cls, path: Path) -> State:
@@ -298,6 +320,8 @@ class State:
                 {str(c): {"oid": int(v["oid"]), "px": float(v["px"]), "size": float(v["size"])} for c, v in dict(d.get("stops") or {}).items()},
                 None if d.get("flows_seen") is None else float(d["flows_seen"]),
                 {str(c): [float(v[0]), float(v[1])] for c, v in dict(d.get("share") or {}).items()},
+                flows_offset=float(d.get("flows_offset") or 0.0),
+                flows_from_ms=float(d.get("flows_from_ms") or 0.0),
             )
         except (ValueError, TypeError, KeyError, IndexError) as e:  # bad JSON or UTF-8 (both ValueErrors), or values of the wrong type
             raise SystemExit(f"{path} is damaged ({e}). Check your positions in the app, then delete {path} to start fresh.") from None
@@ -319,9 +343,24 @@ class State:
             "stops": self.stops,
             "flows_seen": self.flows_seen,
             "share": self.share,
+            "flows_offset": self.flows_offset,
+            "flows_from_ms": self.flows_from_ms,
         }
-        tmp.write_text(json.dumps(data, indent=2))
+        with open(tmp, "w") as f:
+            f.write(json.dumps(data, indent=2))
+            f.flush()
+            os.fsync(f.fileno())  # after a power cut the file must hold the new state or the old one, never nothing
         os.replace(tmp, path)
+
+
+def _jumped(balance: float, before: float | None) -> bool:
+    """The balance moved by more than MODE_SWITCH_MOVE since the last reading."""
+    return before is not None and abs(balance - before) > MODE_SWITCH_MOVE * max(abs(before), 1.0)
+
+
+def _upnl(state: dict[str, Any]) -> float:
+    """Unrealized profit (+) or loss (-) of all open positions."""
+    return sum(float((ap.get("position") or {}).get("unrealizedPnl") or 0.0) for ap in state.get("assetPositions", []))
 
 
 def _side(size: float) -> str:
@@ -360,13 +399,25 @@ class CopyTrader:
         self._flows = 0.0  # money moved in (+) or out (-) since the start, so it is not counted as profit
         self._flows_at = 0.0
         self._flows_equity: float | None = None  # equity at the last good read of the flows; None = not known
+        self._flows_known = False  # read at least once since the start
+        self._flows_changed_at = -DEPOSIT_SETTLE_SECONDS  # when a re-read last found a new deposit or withdrawal
         self._paused_plan: tuple = ()
         self._below_stop = 0
         self._below_stop_at = 0.0
+        self._below_since: float | None = None  # first reading under the stop level in this run of them
+        self._below_suddenly = False  # ... and it came in one jump from well above (a late withdrawal row?)
+        self._above_stop_equity: float | None = None  # last balance above the stop level
+        self._above_stop_upnl = 0.0  # ... and the open trades' profit/loss then
+        self._fresh_upnl = 0.0  # open trades' profit/loss at the last reading made for the stop-loss
         self._target_mode = ""  # the target's account mode, re-read now and then
         self._target_mode_at = 0.0
         self._my_mode = ""
         self._my_mode_at = 0.0
+        self._my_equity_seen: float | None = None  # last balances read, to notice a jump (a mode switch?)
+        self._target_equity_seen: float | None = None
+        # Our last balance that did not jump from the one before: the old-mode balance when the mode changes.
+        self._my_equity_steady: float | None = None
+        self._my_recheck_at = self._target_recheck_at = -MODE_RECHECK_GAP  # last mode re-read caused by a jump
         self._last_target_equity = 0.0  # last reading we trusted
         self._low_target_at: float | None = None
         self._missing: dict[str, float] = {}  # coin -> since when our copy is gone although we did not close it
@@ -437,8 +488,8 @@ class CopyTrader:
                     f"HL_ACCOUNT_ADDRESS {_short(cfg.account_address)} is an API wallet, not your main wallet. "
                     f"Set HL_ACCOUNT_ADDRESS={main} (your main wallet) in .env."
                 )
-            if cfg.dry_run and account_value(self.venue.user_state(cfg.account_address)) <= 0:
-                spot = self.venue.spot_usdc(cfg.account_address)
+            if cfg.dry_run and self._my_equity(self.venue.user_state(cfg.account_address), self.clock()) <= 0:
+                spot = 0.0 if self._my_mode in UNIFIED_MODES else self.venue.spot_usdc(cfg.account_address)
                 log.warning(
                     "your Perps balance is $0%s",
                     f"; ${spot:,.2f} USDC is in Spot: in the app use Transfer -> Spot to Perps" if spot > 0 else "",
@@ -473,6 +524,9 @@ class CopyTrader:
         if not self.state.initialized:
             target = parse_positions(self.venue.user_state(cfg.target_address))
             if not cfg.copy_existing:
+                # A half answer would leave old trades out of the list and copy them: read twice, keep both.
+                time.sleep(CONFIRM_PAUSE)
+                target = {**parse_positions(self.venue.user_state(cfg.target_address)), **target}
                 self.state.ignored = {c: _side(p.size) for c, p in target.items()}
                 if self.state.ignored:
                     log.info(
@@ -538,8 +592,9 @@ class CopyTrader:
         mids = self.venue.mids()
         target = parse_positions(target_state)
         before = self._prev_target
-        if any(c not in target and (before is None or c in before) for c in self.state.owned - set(self.state.ignored)):
-            # Closing is final, so one empty or half answer from the exchange must not trigger it: ask again.
+        if any(c not in target and (before is None or c in before) for c in self.state.owned | set(self.state.ignored)):
+            # Closing is final, and so is releasing an ignored coin (its old trade would be copied):
+            # one empty or half answer from the exchange must not trigger either, so ask again.
             time.sleep(CONFIRM_PAUSE)
             target_state = self.venue.user_state(cfg.target_address)
             target = parse_positions(target_state)
@@ -552,7 +607,7 @@ class CopyTrader:
             mine = dict(self.sim)
             real_equity = cfg.capital_usd
             if cfg.account_address:
-                real_equity = account_value(self.venue.user_state(cfg.account_address)) or cfg.capital_usd
+                real_equity = self._my_equity(self.venue.user_state(cfg.account_address), now) or cfg.capital_usd
         else:
             my_state = self.venue.user_state(cfg.account_address)
             mine = parse_positions(my_state)
@@ -589,21 +644,48 @@ class CopyTrader:
             return []
 
         level = self.stop_level()
-        if level and not cfg.dry_run and real_equity < level and self._flows_stale(real_equity):
-            # A withdrawal also lowers the balance: read deposits/withdrawals again before calling it a loss.
-            self._read_flows(now, real_equity)
-            level = self.stop_level()
         if level and not cfg.dry_run and real_equity < level:
-            if self._below_stop == 0 or now - self._below_stop_at >= STOP_CONFIRM_GAP:
+            counts = self._below_stop == 0 or now - self._below_stop_at >= STOP_CONFIRM_GAP
+            if counts:
+                # Closing everything is final: count only a reading made from scratch (account mode included),
+                # with deposits and withdrawals read again too (a withdrawal also lowers the balance).
+                real_equity = self._fresh_my_equity(now)
+                self._read_flows(now, real_equity)
+                level = self.stop_level()
+            if not level or real_equity >= level:
+                log.warning("balance read again is $%.2f, above the stop-loss: skipping this check", real_equity)
+                self._below_stop, self._below_since = 0, None
+                return []
+            if self._below_since is None:
+                self._below_since = now
+                last, drop = self._above_stop_equity, 0.0
+                if last is not None:
+                    drop = last - real_equity
+                    lost = self._above_stop_upnl - self._fresh_upnl  # what the open trades lost meanwhile
+                # Money that left in one jump while the trades did not lose it: a withdrawal not in the ledger yet.
+                self._below_suddenly = last is not None and drop > MODE_SWITCH_MOVE * last and drop - lost > drop / 2
+            # A deposit or withdrawal can show in the balance and in the ledger at different moments, which
+            # moves the balance or the level for a short time: wait for the two to agree before counting.
+            moving = now - self._flows_changed_at < DEPOSIT_SETTLE_SECONDS or (
+                self._below_suddenly and now - self._below_since < DEPOSIT_SETTLE_SECONDS
+            )
+            if moving:
+                log.warning(
+                    "equity $%.2f below the stop-loss $%.2f just after a sudden move or a deposit/withdrawal: "
+                    "waiting up to %.0fs for the ledger and the balance to agree", real_equity, level, DEPOSIT_SETTLE_SECONDS,
+                )
+                return []
+            if counts:
                 self._below_stop += 1
                 self._below_stop_at = now
             if self._below_stop >= STOP_CONFIRMATIONS:
                 self._emergency_stop(real_equity, mine, mids)
             log.warning("equity $%.2f below the stop-loss $%.2f; confirming on a check at least %.0fs later", real_equity, level, STOP_CONFIRM_GAP)
             return []
-        self._below_stop = 0
+        self._below_stop, self._below_since, self._above_stop_equity = 0, None, real_equity
+        self._above_stop_upnl = _upnl(my_state)
 
-        # Release ignored coins once the target has closed or flipped them.
+        # Release ignored coins once the target has closed or flipped them (a close was read twice, see above).
         for coin, side in list(self.state.ignored.items()):
             p = target.get(coin)
             if p is None or _side(p.size) != side:
@@ -706,13 +788,28 @@ class CopyTrader:
         self._paused_plan = ()
 
         sent = []
+        failed: list[Exception] = []
+        not_closed: set[str] = set()  # coins whose flip close did not go through this time
         try:
             for o in orders:
                 until, _ = self._cooldown.get((o.coin, o.reduce_only), (0.0, 0.0))
+                if o.coin in not_closed and not o.reduce_only:
+                    continue  # the other side opens only once the old one is closed, or it would just net them
                 if until > now:
+                    if o.reduce_only:
+                        not_closed.add(o.coin)
                     continue  # rejected recently: wait before trying this again
-                done = self._execute(o, target.get(o.coin), mine.get(o.coin), mids[o.coin])
+                try:
+                    done = self._execute(o, target.get(o.coin), mine.get(o.coin), mids[o.coin])
+                except Exception as e:
+                    # A timeout or an SDK error in one coin must not hold back the others (closes included).
+                    # The order may still have gone through: the next check reads the account again.
+                    log.warning("order %s %s failed: %s: %s", o.coin, o.reason, type(e).__name__, e)
+                    failed.append(e)
+                    done = False
                 sent.append(o)
+                if not done and o.reduce_only:
+                    not_closed.add(o.coin)
                 if done:
                     if o.coin in target and o.reason in ("open", "increase", "reduce"):
                         self.state.ref[o.coin] = target[o.coin].size
@@ -736,6 +833,8 @@ class CopyTrader:
                 self._forget_sync(c)
             self._save()
         self._sync_stops(my_state, mids, real_equity, now)
+        if failed:
+            raise failed[0]  # the main loop retries with its backoff and reports it
         return sent
 
     # ---- actions -----------------------------------------------------------
@@ -756,28 +855,132 @@ class CopyTrader:
 
     def _target_equity(self, target_state: dict[str, Any], now: float) -> float:
         """All the money the target trades with, whatever their account mode."""
-        if not self._target_mode or now - self._target_mode_at > ACCOUNT_MODE_SECONDS:
-            mode = self.venue.abstraction(self.cfg.target_address)
-            if mode != self._target_mode:
-                log.info("target account mode: %s", mode)
-            self._target_mode, self._target_mode_at = mode, now
-        if self._target_mode in UNIFIED_MODES:
-            return self.venue.spot_usdc(self.cfg.target_address)  # already includes positions and their PnL
-        equity = account_value(target_state)
-        if self.cfg.target_include_spot:
-            # Some traders keep most of their money as USDC in Spot. Counting only Perps would make
-            # them look far more leveraged than they are, and make our copies too big.
-            equity += self.venue.spot_usdc(self.cfg.target_address)
+        addr = self.cfg.target_address
+
+        def read(state: dict[str, Any]) -> float:
+            if self._target_mode in UNIFIED_MODES:
+                return self.venue.spot_usdc(addr)  # already includes positions and their PnL
+            equity = account_value(state)
+            if self.cfg.target_include_spot:
+                # Some traders keep most of their money as USDC in Spot. Counting only Perps would make
+                # them look far more leveraged than they are, and make our copies too big.
+                equity += self.venue.spot_usdc(addr)
+            return equity
+
+        equity = self._mode_checked(
+            "target", addr, target_state, now, read, self._target_equity_seen,
+        )
+        self._target_equity_seen = equity
         return equity
 
     def _my_equity(self, my_state: dict[str, Any], now: float) -> float:
-        """Our own balance, also right if this account is ever switched to unified mode."""
-        if not self._my_mode or now - self._my_mode_at > ACCOUNT_MODE_SECONDS:
-            mode = self.venue.abstraction(self.cfg.account_address)
-            if self._my_mode and mode != self._my_mode:
-                self.notify(f"ℹ️ **Your Hyperliquid account mode changed**\n{self._my_mode} → {mode}. The bot adapts. Please check that 💰 Status shows the right balance.")
-            self._my_mode, self._my_mode_at = mode, now
-        return self.venue.spot_usdc(self.cfg.account_address) if self._my_mode in UNIFIED_MODES else account_value(my_state)
+        """Our own balance, also right if this account is switched to or from unified mode."""
+        addr = self.cfg.account_address
+
+        seen = self._my_equity_seen
+        equity = self._mode_checked("my", addr, my_state, now, self._my_mode_value, seen)
+        if not _jumped(equity, seen):
+            self._my_equity_steady = equity
+        self._my_equity_seen = equity
+        return equity
+
+    def _mode_checked(self, who: str, addr: str, state: dict[str, Any], now: float, read, seen: float | None) -> float:
+        """Read a balance with the right account mode. The mode is remembered for ACCOUNT_MODE_SECONDS, but a
+        switch moves the money between Perps and Spot at once: with the old mode the balance would read far
+        too low (selling copies, even firing the stop-loss) or too high. So a jump in the balance re-reads
+        the mode first, at most once per MODE_RECHECK_GAP, and once more on the next check in case the
+        first answer came from a node that had not seen the switch yet."""
+        mode_at = f"_{who}_mode_at"
+        due = not getattr(self, f"_{who}_mode") or now - getattr(self, mode_at) > ACCOUNT_MODE_SECONDS
+        equity = None
+        if not due:
+            equity = read(state)
+            recheck_at = f"_{who}_recheck_at"
+            if _jumped(equity, seen) and now - getattr(self, recheck_at) >= MODE_RECHECK_GAP:
+                setattr(self, recheck_at, now)
+                due = True
+        changed = False
+        if due:
+            changed = self._read_mode(who, addr, now)
+            if changed:
+                # The state above may be from before the switch: read it again, so both numbers are from after.
+                state = self.venue.user_state(addr)
+                equity = None
+            elif equity is not None:
+                setattr(self, mode_at, 0.0)  # the same mode after a jump: ask once more on the next check
+        if equity is None:
+            equity = read(state)
+        if changed and who == "my":
+            self._my_mode_switched(self._my_equity_steady, equity, now)
+        return equity
+
+    def _read_mode(self, who: str, addr: str, now: float) -> bool:
+        """Re-read an account mode. True if it changed. If the exchange does not answer, the remembered mode
+        is kept and asked again after MODE_RECHECK_GAP; only the very first reading must succeed."""
+        old = getattr(self, f"_{who}_mode")
+        try:
+            mode = self.venue.abstraction(addr)
+        except Exception as e:
+            if not old:
+                raise
+            log.warning("could not read the %s account mode (%s); keeping %s", "target's" if who == "target" else "your", type(e).__name__, old)
+            setattr(self, f"_{who}_mode_at", now - ACCOUNT_MODE_SECONDS + MODE_RECHECK_GAP)
+            return False
+        setattr(self, f"_{who}_mode", mode)
+        setattr(self, f"_{who}_mode_at", now)
+        if mode == old:
+            return False
+        pm = " In portfolio margin mode the bot counts only USDC, not other Spot coins, so the balance may look wrong." if mode == "portfolioMargin" else ""
+        if who == "target":
+            log.info("target account mode: %s", mode)
+            if old:
+                self.notify(f"ℹ️ **The trader's Hyperliquid account mode changed**\n{old} → {mode}. The bot adapts.{pm}")
+        elif old:
+            self._flows_at = 0.0  # deposits and withdrawals count differently in the new mode: read them again
+            log.warning("your account mode changed: %s -> %s", old, mode)
+            self.notify(f"ℹ️ **Your Hyperliquid account mode changed**\n{old} → {mode}. The bot adapts. Please check that 💰 Status shows the right balance.{pm}")
+        elif pm:
+            self.notify(f"⚠️ **Your account is in portfolio margin mode**\n{pm.strip()}")
+        return bool(old)
+
+    def _fresh_my_equity(self, now: float) -> float:
+        """Our balance read again from scratch (mode, account, Spot): a reading that counts toward the
+        stop-loss must not rest on a remembered mode or on numbers from before a switch."""
+        addr = self.cfg.account_address
+        changed = self._read_mode("my", addr, now)
+        self._my_recheck_at = now
+        state = self.venue.user_state(addr)
+        self._fresh_upnl = _upnl(state)
+        equity = self._my_mode_value(state)
+        if changed:
+            self._my_mode_switched(self._my_equity_steady, equity, now)
+        elif not _jumped(equity, self._my_equity_seen):
+            self._my_equity_steady = equity
+        self._my_equity_seen = equity
+        return equity
+
+    def _my_mode_switched(self, before: float | None, after: float, now: float) -> None:
+        """Your account mode changed. Deposits and withdrawals are counted differently in the new mode (your own
+        Spot<->Perps moves stop or start counting), and the balance is measured differently (only USDC in
+        unified mode, only Perps in default mode). Neither is a profit, a loss or new money, so keep what was
+        counted so far, add the change in measurement, and read only new ledger rows in the new mode."""
+        st = self.state
+        if not st.start_ms:
+            return
+        if before is None or not self._flows_known:
+            log.warning("account mode changed before deposits/withdrawals were read: the profit and the %% stop-loss may be off")
+            return
+        moved = after - before
+        st.flows_offset, st.flows_from_ms = self._flows + moved, now * 1000
+        self._flows, self._flows_at, self._flows_equity = st.flows_offset, now, after
+        self._my_equity_steady = after
+        if st.flows_seen is not None:
+            st.flows_seen += moved  # not your deposit or withdrawal: open copies keep their size
+        log.warning("account mode switch: the balance reads $%.2f instead of $%.2f; deposits counted so far set to $%.2f", after, before, st.flows_offset)
+        self._save()
+
+    def _my_mode_value(self, state: dict[str, Any]) -> float:
+        return self.venue.spot_usdc(self.cfg.account_address) if self._my_mode in UNIFIED_MODES else account_value(state)
 
     def _open_leverage(self, coin: str, tpos: Position) -> int:
         return max(1, min(math.ceil(tpos.leverage * max(self.cfg.multiplier, 1.0)), self.cfg.max_coin_leverage, self.assets[coin].max_leverage))
@@ -1080,11 +1283,17 @@ class CopyTrader:
         if not (cfg.account_address and self.state.start_ms):
             return
         try:
-            self._flows = net_perp_flows(self.venue.ledger(cfg.account_address, int(self.state.start_ms)), cfg.account_address, self.state.start_ms)
+            st = self.state
+            since = st.flows_from_ms or st.start_ms
+            rows = self.venue.ledger(cfg.account_address, int(since))
+            flows = st.flows_offset + net_perp_flows(rows, cfg.account_address, since, unified=self._my_mode in UNIFIED_MODES)
+            if self._flows_known and abs(flows - self._flows) > 1.0:
+                self._flows_changed_at = now
+            self._flows, self._flows_known = flows, True
             self._flows_at, self._flows_equity = now, equity
         except Exception as e:  # only profit and the stop level depend on it: never stop trading for this
             self._flows_equity = None  # not known until the next good read: show no profit rather than a wrong one
-            log.debug("could not read deposits/withdrawals: %s", e)
+            log.log(logging.WARNING if not self._flows_known else logging.DEBUG, "could not read deposits/withdrawals: %s", e)
 
     def stop_level(self) -> float | None:
         """Balance at which the stop-loss fires: STOP_EQUITY_USD, or STOP_LOSS_PCT below the money put in
@@ -1092,8 +1301,11 @@ class CopyTrader:
         levels = []
         if self.cfg.stop_equity_usd > 0:
             levels.append(self.cfg.stop_equity_usd)
-        if self.cfg.stop_loss_pct > 0 and self.state.start_equity > 0:
-            levels.append((self.state.start_equity + self._flows) * (1 - self.cfg.stop_loss_pct))
+        # Before the ledger was read once since the start, use the last total the bot saved, never 0:
+        # with a past withdrawal, 0 would put the level far too high and close everything.
+        flows = self._flows if self._flows_known else self.state.flows_seen
+        if self.cfg.stop_loss_pct > 0 and self.state.start_equity > 0 and flows is not None:
+            levels.append((self.state.start_equity + flows) * (1 - self.cfg.stop_loss_pct))
         return max(levels) if levels else None
 
     def _flows_stale(self, equity: float) -> bool:

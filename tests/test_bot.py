@@ -63,6 +63,9 @@ def pos_json(coin, size, lev=2, cross=False):
     return {"position": {"coin": coin, "szi": str(size), "leverage": {"type": "cross" if cross else "isolated", "value": lev}}}
 
 
+START_EQUITY = {ME: 6_000.0, TARGET: 1_000_000.0}
+
+
 class FakeVenue:
     """In-memory exchange: orders fill instantly at the mid unless told otherwise."""
 
@@ -73,6 +76,7 @@ class FakeVenue:
         self.spot = 0.0
         self.mid = {"BTC": 50_000.0, "ETH": 3_000.0, "SOL": 150.0}
         self.equity = {ME: 6_000.0, TARGET: 1_000_000.0}
+        self.withdrawn = {ME: 0.0, TARGET: 0.0}  # money taken out: lowers equity without being a trading loss
         self.pos = {ME: {}, TARGET: {}}
         self.orders = []
         self.stop_log = []
@@ -89,12 +93,22 @@ class FakeVenue:
         return self.agent_list
 
     def spot_usdc(self, address):
-        return self.spot
+        return self.target_spot if address == TARGET else self.spot
 
     mode = "default"  # the target's
+    my_mode = "default"
+    target_spot = 0.0
+    mode_calls = 0
+    mode_error = None  # an exception for abstraction() to raise
+    stale_modes: list = []  # answers from a node that has not seen a switch yet, given before the real one
 
     def abstraction(self, address):
-        return self.mode if address == TARGET else "default"
+        self.mode_calls += 1
+        if self.mode_error:
+            raise self.mode_error
+        if self.stale_modes:
+            return self.stale_modes.pop(0)
+        return self.mode if address == TARGET else self.my_mode
 
     def stop_order(self, coin, is_buy, size, trigger_px, limit_px):
         oid = len(self.stop_log) + 1
@@ -114,10 +128,10 @@ class FakeVenue:
         return self.role
 
     def user_state(self, address):
-        return {
-            "marginSummary": {"accountValue": str(self.equity[address])},
-            "assetPositions": [pos_json(c, s) for c, s in self.pos[address].items() if s != 0],
-        }
+        rows = [pos_json(c, s) for c, s in self.pos[address].items() if s != 0]
+        if rows:  # every change of equity is the trades' profit or loss, except what was taken out
+            rows[0]["position"]["unrealizedPnl"] = str(self.equity[address] - START_EQUITY[address] + self.withdrawn[address])
+        return {"marginSummary": {"accountValue": str(self.equity[address])}, "assetPositions": rows}
 
     def mids(self):
         return dict(self.mid)
@@ -1692,3 +1706,406 @@ def test_positions_and_result_show_real_numbers(tmp_path):
     from copytrader.logic import Order
     assert "about +$2.89 profit" in bot._result(Order("BTC", True, 0.00816, True, "target closed"), 46700.0)
     assert bot._result(Order("BTC", False, 0.001, False, "increase"), 46700.0) == ""
+
+
+# ---------------- account mode switched while the bot runs ----------------
+
+
+def test_switching_your_account_to_unified_is_not_a_loss(tmp_path):
+    """Real case: the account went from default to unified mode. Perps then showed only the margin of the
+    open trades, and with the old mode remembered for 5 minutes the bot took that for the balance and
+    fired the stop-loss."""
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, inbox = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25)
+    bot.start()
+    bot.step()
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12)
+    sent = len(v.orders)
+    t[0] += 60  # well inside the 5 minutes the mode is remembered
+    v.my_mode = "unifiedAccount"
+    v.spot = 6_000.0  # all the money is in Spot now
+    v.equity[ME] = 1_300.0  # Perps shows only what the open trade uses
+    for _ in range(3):
+        t[0] += 6
+        bot.step()
+    assert not bot.state.stopped
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12)
+    assert len(v.orders) == sent  # nothing sold either
+    assert bot.snapshot["my_equity"] == pytest.approx(6_000.0)
+    assert any("account mode changed" in m for m in inbox.msgs)
+
+
+def test_a_real_fall_still_fires_the_stop_loss_in_the_same_mode(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25)
+    bot.start()
+    bot.step()
+    t[0] += 60
+    v.equity[ME] = 1_300.0  # a real loss: the mode did not change
+    t[0] += 6
+    bot.step()
+    t[0] += 6
+    with pytest.raises(SystemExit):
+        bot.step()
+    assert bot.state.stopped
+
+
+def test_target_switching_to_unified_does_not_make_copies_bigger(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0])
+    bot.start()
+    bot.step()
+    sent = len(v.orders)
+    t[0] += 60
+    v.mode = "unifiedAccount"
+    v.target_spot = 1_000_000.0  # the target's money, now in Spot
+    v.equity[TARGET] = 50_000.0  # Perps shows only the margin of their trade
+    for _ in range(3):
+        t[0] += 6
+        bot.step()
+    assert len(v.orders) == sent
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12)
+
+
+def test_switching_your_account_back_from_unified_is_not_a_loss(tmp_path):
+    v = FakeVenue()
+    v.my_mode = "unifiedAccount"
+    v.spot = 6_000.0
+    v.equity[ME] = 1_300.0  # Perps shows only the margin in unified mode
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, inbox = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25)
+    bot.start()
+    bot.step()
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12)
+    sent = len(v.orders)
+    t[0] += 60
+    v.my_mode = "default"  # the money goes back to Perps, Spot is empty
+    v.spot = 0.0
+    v.equity[ME] = 6_000.0
+    for _ in range(3):
+        t[0] += 6
+        bot.step()
+    assert not bot.state.stopped
+    assert len(v.orders) == sent
+    assert bot.snapshot["my_equity"] == pytest.approx(6_000.0)
+    assert any("account mode changed" in m for m in inbox.msgs)
+
+
+def test_one_stale_mode_answer_does_not_fire_the_stop_loss(tmp_path):
+    """A node that has not seen the switch yet answers 'default' once: the readings that count toward
+    the stop-loss read the mode again, so the stop-loss must still not fire."""
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25)
+    bot.start()
+    bot.step()
+    t[0] += 60
+    v.my_mode, v.spot, v.equity[ME] = "unifiedAccount", 6_000.0, 1_300.0
+    v.stale_modes = ["default"]
+    for _ in range(4):
+        t[0] += 6
+        bot.step()
+    assert not bot.state.stopped
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12)
+    assert bot.snapshot["my_equity"] == pytest.approx(6_000.0)
+
+
+def test_target_stale_mode_answer_is_corrected_on_the_next_check(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0])
+    bot.start()
+    bot.step()
+    t[0] += 60
+    v.mode, v.target_spot, v.equity[TARGET] = "unifiedAccount", 1_000_000.0, 50_000.0
+    v.stale_modes = ["default"]
+    t[0] += 6
+    bot.step()
+    t[0] += 6
+    bot.step()
+    assert bot._target_mode == "unifiedAccount"
+    assert bot.snapshot["target_equity"] == pytest.approx(1_000_000.0)
+
+
+def test_mode_request_failing_does_not_block_copying_a_close(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0, "ETH": 100.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0])
+    bot.start()
+    bot.step()
+    assert "BTC" in v.pos[ME]
+    t[0] += 60
+    del v.pos[TARGET]["BTC"]
+    v.equity[TARGET] = 900_000.0  # they closed at a loss: a jump in their balance
+    v.mode_error = RuntimeError("timeout")
+    t[0] += 6
+    bot.step()  # must not raise
+    assert "BTC" not in v.pos[ME]
+
+
+def test_switch_back_between_two_requests_does_not_sell(tmp_path):
+    """The switch lands after the account was read and before Spot was: the bot must not mix the two."""
+    v = FakeVenue()
+    v.my_mode, v.spot, v.equity[ME] = "unifiedAccount", 6_000.0, 1_300.0
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0])
+    bot.start()
+    bot.step()
+    sent = len(v.orders)
+    t[0] += 60
+    real = v.user_state
+    def user_state(address):
+        st = real(address)
+        if address == ME and v.my_mode == "unifiedAccount":
+            v.my_mode, v.spot, v.equity[ME] = "default", 0.0, 6_000.0  # switched right after this answer
+        return st
+    v.user_state = user_state
+    for _ in range(3):
+        t[0] += 6
+        bot.step()
+    assert len(v.orders) == sent
+    assert bot.snapshot["my_equity"] == pytest.approx(6_000.0)
+
+
+def test_jumpy_target_balance_does_not_flood_mode_requests(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0])
+    bot.start()
+    bot.step()
+    t[0] += 10
+    before = v.mode_calls
+    for i in range(60):  # one minute of checks 1 s apart, the balance swinging 6% each time
+        t[0] += 1
+        v.equity[TARGET] = 1_000_000.0 * (1.06 if i % 2 else 0.94)
+        bot.step()
+    assert v.mode_calls - before <= 4
+
+
+def test_dry_run_sizes_a_unified_account_from_its_whole_balance(tmp_path):
+    v = FakeVenue()
+    v.my_mode, v.spot, v.equity[ME] = "unifiedAccount", 6_000.0, 1_300.0
+    v.pos[TARGET] = {"BTC": 20.0}
+    bot = CopyTrader(make_cfg(tmp_path, dry_run=True, secret_key=""), v, clock=lambda: NOW)
+    bot.start()
+    bot.step()
+    assert bot.snapshot["my_equity"] == pytest.approx(6_000.0)
+    assert bot.sim["BTC"].size == pytest.approx(0.12)
+
+
+def test_unified_flows_count_spot_sends_but_not_own_moves():
+    from copytrader.logic import net_perp_flows
+    other = "0x" + "9" * 40
+    led = [
+        {"time": 1, "delta": {"type": "send", "user": ME, "destination": other, "sourceDex": "spot", "destinationDex": "", "token": "USDC", "usdcValue": "3000", "fee": "1", "feeToken": "USDC"}},
+        {"time": 2, "delta": {"type": "send", "user": other, "destination": ME, "sourceDex": "", "destinationDex": "spot", "token": "USDC", "usdcValue": "500", "fee": "0", "feeToken": ""}},
+        {"time": 3, "delta": {"type": "send", "user": ME, "destination": ME, "sourceDex": "", "destinationDex": "spot", "token": "USDC", "usdcValue": "700"}},
+        {"time": 4, "delta": {"type": "spotTransfer", "user": other, "destination": ME, "token": "USDC", "usdcValue": "100", "fee": "0"}},
+        {"time": 5, "delta": {"type": "accountClassTransfer", "usdc": "200", "toPerp": False}},
+    ]
+    assert net_perp_flows(led, ME, 0, unified=True) == pytest.approx(-3001 + 500 + 100)
+    assert net_perp_flows(led, ME, 0) == pytest.approx(-700 - 200)  # default mode: only the Perps side
+
+
+# ---------------- whole-code review: wrong answers, restarts, money moving ----------------
+
+
+def _once(fn, first):
+    """Answer `first` on the first call for the target, then the real thing."""
+    calls = [0]
+    def wrapped(address):
+        if address == TARGET:
+            calls[0] += 1
+            if calls[0] == 1:
+                return first
+        return fn(address)
+    return wrapped
+
+
+def test_one_empty_target_answer_does_not_release_an_ignored_coin(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}  # held before the start: not copied
+    bot = CopyTrader(make_cfg(tmp_path, copy_existing=False), v)
+    bot.start(); bot.step()
+    real = v.user_state
+    v.user_state = _once(real, {"marginSummary": {"accountValue": "1000000"}, "assetPositions": []})
+    bot.step()
+    v.user_state = real
+    bot.step()
+    assert v.orders == [] and bot.state.ignored == {"BTC": "long"}
+
+
+def test_start_reads_the_target_twice_before_choosing_what_to_ignore(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    v.user_state = _once(v.user_state, {"marginSummary": {"accountValue": "1000000"}, "assetPositions": []})
+    bot = CopyTrader(make_cfg(tmp_path, copy_existing=False), v)
+    bot.start(); bot.step()
+    assert v.orders == [] and bot.state.ignored == {"BTC": "long"}
+
+
+def _withdraw_row(t_ms, usd):
+    return {"time": t_ms, "delta": {"type": "withdraw", "usdc": str(usd), "fee": "0"}}
+
+
+def test_restart_with_the_ledger_down_keeps_the_saved_deposits(tmp_path):
+    """You took $700 out earlier. After a restart the ledger cannot be read: counting $0 taken out would put the
+    stop level at $750 on a $375 balance and close everything."""
+    v = FakeVenue(); v.equity[ME] = 1_000.0
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25)
+    bot.start(); bot.step()
+    v.ledger_rows = [_withdraw_row(NOW * 1000 + 1, 700)]
+    v.withdrawn[ME] = 700; v.equity[ME] = 375.0
+    for _ in range(3):
+        t[0] += 40; bot.step()
+    assert bot.state.flows_seen == pytest.approx(-700) and not bot.state.stopped
+    def down(*a):
+        raise TimeoutError("ledger")
+    v.ledger = down
+    again, _ = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25)
+    again.start()  # must not refuse: the level is $225, not $750
+    assert again.stop_level() == pytest.approx(225.0)
+    for _ in range(3):
+        t[0] += 6; again.step()
+    assert not again.state.stopped
+
+
+def test_mode_switch_does_not_move_the_stop_level(tmp_path):
+    """Default mode: you moved $3,000 from Perps to Spot and bought a token with it, then switched to unified.
+    Read again in unified mode the move would stop counting and lift the level from $2,250 to $4,500."""
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25)
+    bot.start(); bot.step()
+    v.ledger_rows = [{"time": NOW * 1000 + 1, "delta": {"type": "send", "user": ME, "destination": ME, "sourceDex": "", "destinationDex": "spot", "token": "USDC", "usdcValue": "3000"}}]
+    v.withdrawn[ME] = 3_000; v.equity[ME] = 3_000.0
+    for _ in range(3):
+        t[0] += 40; bot.step()
+    assert bot.stop_level() == pytest.approx(2_250.0)
+    v.my_mode, v.spot, v.equity[ME] = "unifiedAccount", 3_000.0, 700.0  # the token is not USDC: not counted
+    for _ in range(4):
+        t[0] += 40; bot.step()
+    assert not bot.state.stopped and bot.stop_level() == pytest.approx(2_250.0)
+    assert bot.snapshot["my_equity"] == pytest.approx(3_000.0)
+    again, _ = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25)  # and after a restart
+    again.start(); t[0] += 40; again.step()
+    assert again.stop_level() == pytest.approx(2_250.0)
+
+
+def test_withdrawal_late_in_the_ledger_does_not_fire_the_stop_loss(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25)
+    bot.start(); bot.step()
+    v.withdrawn[ME] = 3_500; v.equity[ME] = 2_500.0  # below the $4,500 level, but the trades lost nothing
+    for _ in range(5):  # 30 s with no ledger row yet
+        t[0] += 6; bot.step()
+    v.ledger_rows = [_withdraw_row(NOW * 1000 + 1, 3_500)]
+    for _ in range(3):
+        t[0] += 6; bot.step()
+    assert not bot.state.stopped
+    assert bot.stop_level() == pytest.approx(1_875.0)
+
+
+def test_deposit_seen_in_the_ledger_first_does_not_fire_the_stop_loss(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    t = [NOW]
+    bot, _ = live_bot(tmp_path, v, clock=lambda: t[0], stop_loss_pct=0.25)
+    bot.start(); bot.step()
+    v.ledger_rows = [{"time": NOW * 1000 + 1, "delta": {"type": "deposit", "usdc": "5000"}}]
+    t[0] += 31; bot.step()  # deposits read again: the level is now $8,250 while the balance still shows $6,000
+    for _ in range(3):
+        t[0] += 6; bot.step()
+    v.equity[ME] = 11_000.0; v.withdrawn[ME] = -5_000
+    t[0] += 6; bot.step()
+    assert not bot.state.stopped
+
+
+def test_flip_does_not_open_the_other_side_when_the_close_failed(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0}
+    bot, _ = live_bot(tmp_path, v)
+    bot.start(); bot.step()
+    real = v.ioc_order
+    def ioc(coin, is_buy, size, limit_px, reduce_only):
+        if reduce_only:
+            raise OrderRejected("busy")
+        return real(coin, is_buy, size, limit_px, reduce_only)
+    v.ioc_order = ioc
+    v.pos[TARGET] = {"BTC": -20.0}
+    v.orders.clear()
+    bot.step()
+    assert v.orders == [] and v.pos[ME]["BTC"] == pytest.approx(0.12)
+
+
+def test_one_coin_failing_does_not_hold_back_another_close(tmp_path):
+    v = FakeVenue()
+    v.pos[TARGET] = {"BTC": 20.0, "ETH": 100.0}
+    bot, _ = live_bot(tmp_path, v)
+    bot.start(); bot.step()
+    assert "BTC" in v.pos[ME] and "ETH" in v.pos[ME]
+    real = v.ioc_order
+    def ioc(coin, *a):
+        if coin == "BTC":
+            raise TimeoutError("no answer")
+        return real(coin, *a)
+    v.ioc_order = ioc
+    v.pos[TARGET] = {}
+    with pytest.raises(TimeoutError):
+        bot.step()
+    assert "ETH" not in v.pos[ME]
+
+
+def test_close_all_and_resume_wake_the_loop(tmp_path):
+    from copytrader.telegram import make_handler
+    v = FakeVenue()
+    bot, _ = live_bot(tmp_path, v)
+    h = make_handler(bot)
+    h("/closeall confirm")
+    assert bot.close_all_requested and bot.wake.is_set()
+    bot.wake.clear(); bot.paused = True
+    h("/resume")
+    assert bot.wake.is_set()
+
+
+def test_config_refuses_values_that_cannot_work(tmp_path, monkeypatch):
+    monkeypatch.setattr("os.environ", {})
+    env = tmp_path / ".env"
+    env.write_text(f"TARGET_ADDRESS={TARGET}\nHL_ACCOUNT_ADDRESS={ME}\nDRY_RUN=false\nHL_SECRET_KEY={'a' * 64}\n")
+    env.chmod(0o600)
+    load_config(env)
+    for k, val, msg in [("MAX_COIN_LEVERAGE", "2.5", "whole"), ("COPY_MULTIPLIER", "0", "COPY_MULTIPLIER"), ("MIN_ORDER_USD", "10", "MIN_ORDER_USD")]:
+        monkeypatch.setenv(k, val)
+        with pytest.raises(ConfigError, match=msg):
+            load_config(env)
+        monkeypatch.delenv(k)
+
+
+def test_ledger_reads_every_page():
+    from copytrader.bot import HyperliquidVenue
+    rows = [{"time": 1000 + i // 3, "hash": f"h{i}", "delta": {"i": i}} for i in range(1300)]
+    class Info:
+        def post(self, path, body):
+            return [r for r in rows if r["time"] >= body["startTime"]][:500]
+    v = HyperliquidVenue.__new__(HyperliquidVenue)
+    v._info = Info()
+    got = HyperliquidVenue.ledger.__get__(v)  # bound without connecting
+    v.__dict__["info"] = v._info
+    assert len({r["hash"] for r in got("x", 0)}) == 1300

@@ -1,2 +1,3 @@
 hyperliquid-python-sdk==0.24.1
 requests[socks]
+websocket-client>=1.8  # feed.py uses it directly
