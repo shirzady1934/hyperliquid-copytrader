@@ -74,6 +74,7 @@ class FakeVenue:
     def __init__(self):
         self.agent_list = [{"name": "copybot", "address": self.signer_address, "validUntil": (NOW + 100 * 86400) * 1000}]
         self.spot = 0.0
+        self.spot_hold = {}
         self.mid = {"BTC": 50_000.0, "ETH": 3_000.0, "SOL": 150.0}
         self.equity = {ME: 6_000.0, TARGET: 1_000_000.0}
         self.withdrawn = {ME: 0.0, TARGET: 0.0}  # money taken out: lowers equity without being a trading loss
@@ -98,6 +99,7 @@ class FakeVenue:
     mode = "default"  # the target's
     my_mode = "default"
     target_spot = 0.0
+    target_upnl = 0.0  # the target's open trades' profit or loss
     mode_calls = 0
     mode_error = None  # an exception for abstraction() to raise
     stale_modes: list = []  # answers from a node that has not seen a switch yet, given before the real one
@@ -129,8 +131,9 @@ class FakeVenue:
 
     def user_state(self, address):
         rows = [pos_json(c, s) for c, s in self.pos[address].items() if s != 0]
-        if rows:  # every change of equity is the trades' profit or loss, except what was taken out
-            rows[0]["position"]["unrealizedPnl"] = str(self.equity[address] - START_EQUITY[address] + self.withdrawn[address])
+        if rows:  # our every change of equity is the trades' profit or loss, except what was taken out
+            pnl = self.equity[address] - START_EQUITY[address] + self.withdrawn[address] if address == ME else self.target_upnl
+            rows[0]["position"]["unrealizedPnl"] = str(pnl)
         return {"marginSummary": {"accountValue": str(self.equity[address])}, "assetPositions": rows}
 
     def mids(self):
@@ -1381,25 +1384,22 @@ def _all_in(tmp_path, **kw):
 
 
 def test_target_deposit_does_not_make_us_sell(tmp_path):
-    v, bot, inbox, c = _all_in(tmp_path)
+    v, bot, inbox, c = _all_in(tmp_path)  # 0.12 BTC of their 40 on $1M
     _unified(v, 2_000_000.0, 40.0)  # deposits $1M, does not trade
-    for _ in range(50): _run(bot, c, 60)
+    for _ in range(30): _run(bot, c, 3600)  # also not after 24 hours
     assert v.orders == []
     assert sum("added money" in m for m in inbox.msgs) == 1  # told once
-    _unified(v, 2_000_000.0, 50.0); _run(bot, c)  # buys in steps with the new money
-    _unified(v, 2_000_000.0, 80.0); _run(bot, c)
-    assert v.orders == [] and v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-3)
-    _unified(v, 2_000_000.0, 40.0); _run(bot, c)  # sells half: copied at once
-    assert v.pos[ME]["BTC"] == pytest.approx(0.06, rel=1e-2)
+    _unified(v, 2_000_000.0, 50.0); _run(bot, c)  # adds 10 BTC: only that is copied, at the new balance
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12 + 10 * 0.5 * 6_000 / 2_000_000, rel=1e-2)
+    _unified(v, 2_000_000.0, 25.0); _run(bot, c)  # sells half: so do we
+    assert v.pos[ME]["BTC"] == pytest.approx((0.12 + 0.015) / 2, rel=1e-2)
 
 
-def test_target_sell_and_close_during_the_wait_are_copied_at_once(tmp_path):
+def test_target_sell_and_close_after_a_deposit_are_copied_at_once(tmp_path):
     v, bot, _, c = _all_in(tmp_path)
     _unified(v, 2_000_000.0, 40.0); _run(bot, c, 3600)
-    _unified(v, 2_000_000.0, 50.0); _run(bot, c)  # buys a little: we still do not sell
-    assert v.orders == []
-    _unified(v, 2_000_000.0, 45.0); _run(bot, c)  # sells a little
-    assert v.pos[ME]["BTC"] < 0.08
+    _unified(v, 2_000_000.0, 36.0); _run(bot, c)  # sells 10%
+    assert v.pos[ME]["BTC"] == pytest.approx(0.108, rel=1e-2)
     _unified(v, 2_000_000.0, 0); _run(bot, c)
     assert "BTC" not in v.pos[ME]
 
@@ -1415,40 +1415,38 @@ def test_target_withdrawal_does_not_make_us_buy(tmp_path):
     assert sum("took money out" in m for m in inbox.msgs) == 1
 
 
-def test_gap_around_the_threshold_is_not_reported_as_a_withdrawal(tmp_path):
-    """A last small add is skipped, so the copy sits ~10% short. Tiny balance moves must not send messages."""
+def test_small_balance_swings_send_no_message_and_no_order(tmp_path):
     v, bot, inbox, c = _all_in(tmp_path)
-    _unified(v, 1_000_000.0, 44.3); _run(bot, c)  # adds: we are 9.7% short, under the 10% threshold
     for _ in range(5):
-        _unified(v, 990_000.0, 44.3)  # 10.6% short
+        _unified(v, 970_000.0, 40.0)
         for _ in range(10): _run(bot, c, 30)
-        assert "BTC" in bot.state.hold
-        _unified(v, 1_000_000.0, 44.3)
+        _unified(v, 1_000_000.0, 40.0)
         for _ in range(10): _run(bot, c, 30)
-        assert "BTC" not in bot.state.hold
     assert v.orders == [] and not any("money" in m for m in inbox.msgs)
 
 
-def test_each_real_withdrawal_is_reported_once_even_when_the_gap_hovers(tmp_path):
+def test_price_swings_of_the_target_are_not_reported_as_money_moved(tmp_path):
     v, bot, inbox, c = _all_in(tmp_path)
-    told = lambda: sum("took money out" in m for m in inbox.msgs)
-    for eq in (850_000.0, 950_000.0, 850_000.0, 950_000.0, 850_000.0):
-        _unified(v, eq, 40.0)
+    for pnl in (-150_000.0, 50_000.0, -150_000.0):  # their trades lose and win: balance moves, cash does not
+        v.target_upnl = pnl; _unified(v, 1_000_000.0 + pnl, 40.0)
         for _ in range(10): _run(bot, c, 30)
-    assert v.orders == [] and told() == 1
-    _unified(v, 600_000.0, 40.0)
+    assert v.orders == [] and not any("money" in m for m in inbox.msgs)
+    v.target_upnl = 0.0; _unified(v, 600_000.0, 40.0)  # takes $400k out
     for _ in range(10): _run(bot, c, 30)
-    assert told() == 2 and "$850,000 → $600,000" in inbox.msgs[-1]
+    assert v.orders == [] and sum("took money out" in m for m in inbox.msgs) == 1
+    assert "$1,000,000 → $600,000" in inbox.msgs[-1]
 
 
-def test_wait_survives_restart_and_ends_after_24_hours(tmp_path):
+def test_kept_size_survives_a_restart_and_a_balance_change_while_off(tmp_path):
     v, bot, _, c = _all_in(tmp_path)
-    _unified(v, 2_000_000.0, 40.0); _run(bot, c)
+    _unified(v, 2_000_000.0, 40.0); _run(bot, c)  # deposits $1M
+    _unified(v, 500_000.0, 40.0)  # while the bot is off: takes $1.5M out
     again = CopyTrader(bot.cfg, v, clock=c)
-    again.start(); c.t += 23 * 3600; again.step()
-    assert v.orders == []
-    c.t += 2 * 3600; again.step()
-    assert v.pos[ME]["BTC"] == pytest.approx(0.06, rel=1e-2)
+    again.start()
+    for _ in range(30): c.t += 3600; again.step()
+    assert v.orders == [] and v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-3)
+    _unified(v, 500_000.0, 45.0); again.step()  # adds 5 BTC: copied at the $500k balance
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12 + 5 * 0.5 * 6_000 / 500_000, rel=1e-2)
 
 
 def _deposit(v, c, amount, balance):
@@ -2109,3 +2107,365 @@ def test_ledger_reads_every_page():
     got = HyperliquidVenue.ledger.__get__(v)  # bound without connecting
     v.__dict__["info"] = v._info
     assert len({r["hash"] for r in got("x", 0)}) == 1300
+
+
+# ---------------- target under TARGET_MIN_BALANCE_USD ----------------
+
+def _low_floor(tmp_path):
+    """We copy 0.12 BTC of a $1M target; new trades stop under a $100k target balance."""
+    v = FakeVenue(); _unified(v, 1_000_000.0, 40.0)
+    bot, inbox, c = _guarded(tmp_path, v, target_min_balance_usd=100_000.0)
+    bot.start(); _run(bot, c); _run(bot, c)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-3)
+    v.orders.clear()
+    return v, bot, inbox, c
+
+
+def test_target_gambling_a_small_balance_opens_nothing(tmp_path):
+    v, bot, inbox, c = _low_floor(tmp_path)
+    _unified(v, 100.0, 0)  # closes BTC and takes all but $100 out
+    for _ in range(10): _run(bot, c, 60)
+    assert "BTC" not in v.pos[ME]  # their close is still copied
+    assert bot.state.target_low and sum("New trades STOPPED" in m for m in inbox.msgs) == 1
+    v.orders.clear()
+    _unified(v, 100.0, 0.08, lev=40)  # $4,000 of BTC on $100: a 40x gamble
+    for _ in range(10): _run(bot, c, 60)
+    assert v.orders == [] and "BTC" not in v.pos[ME]
+    _unified(v, 1_000_000.0, 40.0)  # money back: still stopped until /resume
+    for _ in range(5): _run(bot, c, 60)
+    assert v.orders == [] and bot.state.target_low
+
+
+def test_target_under_the_limit_still_has_its_sells_copied(tmp_path):
+    v, bot, _, c = _low_floor(tmp_path)
+    _unified(v, 50_000.0, 1.0)  # sells most of it and withdraws
+    for _ in range(5): _run(bot, c, 60)
+    assert v.orders and all(ro for *_, ro in v.orders)  # only reduce-only sells
+    assert 0 < v.pos[ME]["BTC"] < 0.12
+    _unified(v, 50_000.0, 2.0)  # adds again
+    have = v.pos[ME]["BTC"]
+    for _ in range(5): _run(bot, c, 60)
+    assert v.pos[ME]["BTC"] == have
+
+
+def test_resume_after_the_target_is_back_copies_again(tmp_path):
+    from copytrader.telegram import make_handler
+    v, bot, inbox, c = _low_floor(tmp_path)
+    _unified(v, 100.0, 0)
+    for _ in range(3): _run(bot, c, 60)
+    assert bot.state.target_low
+    handle = make_handler(bot)
+    _unified(v, 1_000_000.0, 40.0)
+    assert "RESUMED" in handle("/resume")
+    _run(bot, c, 60)
+    assert not bot.state.target_low and v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-2)
+
+
+def test_resume_while_still_under_the_limit_stops_again(tmp_path):
+    from copytrader.telegram import make_handler
+    v, bot, inbox, c = _low_floor(tmp_path)
+    _unified(v, 100.0, 0)
+    for _ in range(3): _run(bot, c, 60)
+    handle = make_handler(bot)
+    assert "still under your limit" in handle("/resume")
+    _unified(v, 100.0, 0.08, lev=40)
+    for _ in range(3): _run(bot, c, 60)
+    assert "BTC" not in v.pos[ME] and bot.state.target_low
+
+
+def test_one_low_reading_under_the_limit_does_not_latch(tmp_path):
+    v, bot, inbox, c = _low_floor(tmp_path)
+    v.spot_usdc = lambda a: 90_000.0 if a == TARGET else 0.0  # one bad reading
+    _run(bot, c, 10)
+    v.spot_usdc = lambda a: 1_000_000.0 if a == TARGET else 0.0
+    _run(bot, c, 10)
+    assert not bot.state.target_low and not any("STOPPED" in m for m in inbox.msgs)
+
+
+def test_stopped_new_trades_survive_a_restart(tmp_path):
+    v, bot, inbox, c = _low_floor(tmp_path)
+    _unified(v, 100.0, 0)
+    for _ in range(3): _run(bot, c, 60)
+    bot2, inbox2 = live_bot(tmp_path, v, clock=c, max_total_leverage=2.0, max_margin_pct=0.70, exchange_stop=True,
+                            stop_loss_pct=0.25, multiplier=0.5, target_min_balance_usd=100_000.0)
+    assert bot2.target_low
+    _unified(v, 1_000_000.0, 40.0)
+    bot2.start(); _run(bot2, c, 60)
+    assert "BTC" not in v.pos[ME] and bot2.state.target_low  # the target is back, but you did not resume
+    from copytrader.telegram import make_handler
+    make_handler(bot2)("/resume")
+    _run(bot2, c, 60)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-2)
+
+
+def test_news_of_a_trade_not_copied_while_stopped_says_so(tmp_path):
+    v, bot, inbox, c = _low_floor(tmp_path)
+    _unified(v, 50_000.0, 1.0)
+    for _ in range(3): _run(bot, c, 60)
+    inbox.msgs.clear()
+    _unified(v, 50_000.0, 2.0)  # adds while stopped
+    _run(bot, c, 60)
+    assert any("made bigger" in m and "new trades are stopped" in m for m in inbox.msgs)
+
+
+
+def test_add_blocked_under_the_limit_is_copied_after_resume(tmp_path):
+    """An add the bot did not copy while stopped must not be booked as copied, or /resume never copies it."""
+    import dataclasses
+    from copytrader.telegram import make_handler
+    v, bot, _, c = _low_floor(tmp_path)  # 0.12 BTC of their 40 on $1M
+    _unified(v, 50_000.0, 20.0)  # sells half and takes money out: we sell half
+    for _ in range(3): _run(bot, c, 60)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.06, rel=1e-2)
+    _unified(v, 50_000.0, 21.0)  # adds 1 BTC while under the limit: not copied
+    for _ in range(3): _run(bot, c, 60)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.06, rel=1e-2)
+    bot.cfg = dataclasses.replace(bot.cfg, target_min_balance_usd=10_000.0)  # you lower the limit, then resume
+    make_handler(bot)("/resume")
+    _run(bot, c, 10)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.06 + 1 * 0.5 * 6_000 / 50_000, rel=0.02)
+
+
+def test_status_shows_the_money_not_used_by_trades_or_orders(tmp_path):
+    from copytrader.telegram import make_handler
+    v = FakeVenue(); _unified(v, 1_000_000.0, 40.0)
+    v.spot_hold[TARGET] = 1_000_000.0 / 2 + 17_000.0  # their 2x margin, plus $17k held by waiting orders
+    real = v.user_state
+    def state(address):  # our account in default mode: Hyperliquid's withdrawable is what is free
+        s = real(address)
+        if address == ME:
+            s["withdrawable"] = "5327.31"
+        return s
+    v.user_state = state
+    bot, _ = live_bot(tmp_path, v)
+    bot.start(); bot.step()
+    st = make_handler(bot)("/status")
+    assert "Free (not in trades or orders): $5,327.31" in st
+    assert "Balance $1,000,000 · free $483,000 ·" in st
+
+
+def test_free_money_of_our_unified_account_is_the_spot_balance_not_on_hold(tmp_path):
+    v = FakeVenue(); v.my_mode = "unifiedAccount"; v.spot = 6_000.0
+    v.spot_hold[ME] = 672.69
+    v.pos[TARGET] = {"BTC": 20.0}
+    bot, _ = live_bot(tmp_path, v)
+    bot.start(); bot.step()
+    assert bot.snapshot["my_free"] == pytest.approx(6_000.0 - 672.69)
+
+
+def test_free_money_of_a_default_target_counting_spot_leaves_out_the_spot_hold(tmp_path):
+    v = FakeVenue(); v.target_spot = 200_000.0; v.spot_hold[TARGET] = 50_000.0
+    real = v.user_state
+    def state(address):
+        s = real(address)
+        if address == TARGET:
+            s["withdrawable"] = "300000"
+        return s
+    v.user_state = state
+    bot, _ = live_bot(tmp_path, v, target_include_spot=True)
+    bot.start(); bot.step()
+    assert bot.snapshot["target_free"] == pytest.approx(300_000.0 + 150_000.0)
+
+
+# ---------------- COPY_MULTIPLIER changed between runs ----------------
+
+def _restart_with(tmp_path, v, c, multiplier):
+    bot, inbox = live_bot(tmp_path, v, clock=c, max_total_leverage=2.0, max_margin_pct=0.70, exchange_stop=True,
+                          stop_loss_pct=0.25, multiplier=multiplier)
+    bot.start()
+    return bot, inbox
+
+
+def test_bigger_multiplier_keeps_open_copies_and_copies_new_adds_at_it(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)  # 0.12 BTC at multiplier 0.5
+    bot2, inbox = _restart_with(tmp_path, v, c, 0.8)
+    for _ in range(3): _run(bot2, c)
+    assert v.orders == [] and v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-3)  # nothing bought at today's price
+    assert sum("Copy size changed: 0.5 → 0.8" in m for m in inbox.msgs) == 1
+    _unified(v, 1_000_000.0, 50.0)  # they add 10 BTC: copied at the new size, 10 * 0.8 * 6000 / 1M
+    for _ in range(3): _run(bot2, c)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12 + 10 * 0.8 * 6_000 / 1_000_000, rel=0.02)
+
+
+def test_bigger_multiplier_is_used_in_full_for_the_next_trade(tmp_path):
+    v, bot, _, c = _all_in(tmp_path, max_total_leverage=4.0)
+    bot2, _ = _restart_with(tmp_path, v, c, 0.8)
+    _run(bot2, c)
+    _unified(v, 1_000_000.0, 0)  # they close
+    for _ in range(3): _run(bot2, c)
+    assert "BTC" not in v.pos[ME]
+    _unified(v, 1_000_000.0, 10.0)  # and open again
+    for _ in range(3): _run(bot2, c)
+    assert v.pos[ME]["BTC"] == pytest.approx(10 * 0.8 * 6_000 / 1_000_000, rel=0.02)
+
+
+def test_smaller_multiplier_makes_open_copies_smaller_at_once(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)
+    bot2, inbox = _restart_with(tmp_path, v, c, 0.25)
+    for _ in range(3): _run(bot2, c)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.06, rel=0.02)
+    assert sum("made smaller now" in m for m in inbox.msgs) == 1
+
+
+def test_bigger_multiplier_and_your_withdrawal_together_still_copy_an_add_made_while_off(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)  # 0.12 BTC of their 40 at 0.5, on $6,000
+    _unified(v, 1_000_000.0, 50.0)  # while the bot is off they add 10 BTC
+    _deposit(v, c, -1_000.0, 5_000.0)  # and you take $1,000 out
+    bot2, _ = _restart_with(tmp_path, v, c, 0.8)
+    for _ in range(3): _run(bot2, c)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.12 + 10 * 0.8 * 5_000 / 1_000_000, rel=0.02)
+
+
+# ---------------- the target's balance moves without a trade ----------------
+
+def test_free_money_taken_out_then_a_small_fill_copies_only_the_fill(tmp_path):
+    """$500k of BTC on $1M; they take all free money out ($120k left), then a waiting order adds 0.5 BTC.
+    Only the 0.5 BTC is copied, at the new balance: not the whole jump their withdrawal made in the full share."""
+    v = FakeVenue(); _unified(v, 1_000_000.0, 10.0)
+    bot, inbox, c = _guarded(tmp_path, v, multiplier=0.8, max_coin_leverage=3)
+    bot.start(); _run(bot, c); _run(bot, c)
+    have = v.pos[ME]["BTC"]
+    _unified(v, 120_000.0, 10.0)
+    for _ in range(30): _run(bot, c, 3600)  # also not after 24 hours
+    assert v.pos[ME]["BTC"] == pytest.approx(have, rel=1e-3)
+    _unified(v, 120_000.0, 12.0)  # 2 BTC of waiting orders fill
+    for _ in range(3): _run(bot, c)
+    assert v.pos[ME]["BTC"] == pytest.approx(have + 2 * 0.8 * 6_000 / 120_000, rel=0.02)
+
+
+def test_partial_fill_completes_while_the_target_balance_moves(tmp_path):
+    v = FakeVenue(); _unified(v, 1_000_000.0, 0)
+    bot, _, c = _guarded(tmp_path, v)
+    bot.start(); _run(bot, c)
+    v.fill_fraction = 0.5
+    _unified(v, 1_000_000.0, 20.0); _run(bot, c)  # opens: only half fills
+    v.fill_fraction = 1.0
+    _unified(v, 1_010_000.0, 20.0); _run(bot, c)  # their balance moves a little meanwhile
+    assert v.pos[ME]["BTC"] == pytest.approx(20 * 0.5 * 6_000 / 1_000_000, rel=0.02)
+
+
+def test_your_loss_still_makes_copies_smaller(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)  # 0.12 BTC on $6,000
+    _unified(v, 1_000_000.0, 40.0)
+    v.equity[ME] = 4_500.0  # your balance falls 25%: as before, made smaller after BALANCE_CHANGE_WAIT_HOURS
+    for _ in range(26): _run(bot, c, 3600)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.09, rel=0.02)
+
+
+def test_one_wrong_target_balance_reading_sends_no_order(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)
+    for bad in (300_000.0, 3_000_000.0):
+        v.spot_usdc = lambda a, bad=bad: bad if a == TARGET else 0.0
+        _run(bot, c, 30)
+        v.spot_usdc = lambda a: 1_000_000.0 if a == TARGET else 0.0
+        _run(bot, c, 30)
+    assert v.orders == [] and v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-3)
+
+
+def test_bigger_multiplier_after_the_target_deposited_does_not_sell(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)  # 0.12 BTC of their 40 on $1M, at 0.5
+    _unified(v, 2_000_000.0, 40.0); _run(bot, c)  # deposits $1M: we keep 0.12, above their share now
+    bot2, _ = _restart_with(tmp_path, v, c, 0.8)
+    for _ in range(3): _run(bot2, c)
+    assert v.orders == [] and v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-3)
+
+
+@pytest.mark.parametrize("their_balance, yours_left, expected", [
+    (500_000.0, 3_000.0, 0.06),  # they took money out first, then you take half of yours out
+    (2_000_000.0, 4_500.0, 0.09),  # they put money in first, then you take a quarter out
+])
+def test_your_withdrawal_after_their_balance_moved_shrinks_by_your_part(tmp_path, their_balance, yours_left, expected):
+    v, bot, _, c = _all_in(tmp_path)  # 0.12 BTC on $6,000
+    _unified(v, their_balance, 40.0)
+    for _ in range(3): _run(bot, c)
+    _deposit(v, c, yours_left - 6_000.0, yours_left)
+    for _ in range(3): _run(bot, c)
+    assert v.pos[ME]["BTC"] == pytest.approx(expected, rel=0.02)
+
+
+def test_smaller_multiplier_after_their_balance_moved_shrinks_by_its_part(tmp_path):
+    v, bot, _, c = _all_in(tmp_path)  # 0.12 BTC at 0.5
+    _unified(v, 500_000.0, 40.0)  # they take half out: we keep 0.12
+    for _ in range(3): _run(bot, c)
+    bot2, _ = _restart_with(tmp_path, v, c, 0.25)
+    for _ in range(3): _run(bot2, c)
+    assert v.pos[ME]["BTC"] == pytest.approx(0.06, rel=0.02)
+
+
+def test_profit_from_a_closed_trade_is_not_reported_as_money_put_in(tmp_path):
+    v = FakeVenue(); v.mode = "unifiedAccount"
+    v.spot_usdc = lambda a: 1_000_000.0 if a == TARGET else 0.0
+    v.pos[TARGET] = {"BTC": 20.0, "ETH": 100.0}
+    bot, inbox, c = _guarded(tmp_path, v)
+    bot.start(); _run(bot, c); _run(bot, c)
+    v.target_upnl = 60_000.0; v.spot_usdc = lambda a: 1_060_000.0 if a == TARGET else 0.0  # ETH gains 6% of their account
+    for _ in range(3): _run(bot, c)
+    v.pos[TARGET] = {"BTC": 20.0}; v.target_upnl = 0.0  # and they close it: the profit moves into their cash
+    for _ in range(3): _run(bot, c)
+    v.spot_usdc = lambda a: 1_065_000.0 if a == TARGET else 0.0  # a small move later
+    for _ in range(3): _run(bot, c)
+    assert not any("added money" in m for m in inbox.msgs)
+
+
+def test_an_add_near_the_leverage_cap_cuts_the_other_coins_at_once(tmp_path):
+    """Found by the stress test: the add was copied, the cuts that make room for it waited 24 hours."""
+    v = FakeVenue(); v.mode = "unifiedAccount"
+    v.spot_usdc = lambda a: 1_000_000.0 if a == TARGET else 0.0
+    v.pos[TARGET] = {"BTC": 40.0, "ETH": 300.0}  # $2.9M on $1M: our copy sits at the 2x cap
+    bot, _, c = _guarded(tmp_path, v, multiplier=1.0)
+    bot.start(); _run(bot, c); _run(bot, c)
+    v.pos[TARGET] = {"BTC": 40.0, "ETH": 600.0}  # they add ETH
+    _run(bot, c)
+    expo = sum(abs(s) * v.mid[k] for k, s in v.pos[ME].items())
+    assert expo <= 2.0 * 6_000 * 1.10 + 1
+
+
+def test_a_flip_is_closed_while_their_balance_reads_zero(tmp_path):
+    v = FakeVenue(); v.mode = "unifiedAccount"
+    te = [1_000_000.0]
+    v.spot_usdc = lambda a: te[0] if a == TARGET else 0.0
+    v.pos[TARGET] = {"BTC": 20.0}
+    bot, _, c = _guarded(tmp_path, v)
+    bot.start(); _run(bot, c); _run(bot, c)
+    assert v.pos[ME]["BTC"] > 0
+    te[0] = 0.0; v.pos[TARGET] = {"BTC": -20.0}  # they flip while their balance reads $0
+    for _ in range(3): _run(bot, c, 10)
+    assert v.pos[ME].get("BTC", 0.0) == 0.0
+
+
+def test_a_price_move_that_moves_both_balances_sends_no_order(tmp_path):
+    """Prices move: their balance and yours move by the same share. The copy is still the right size: no order, ever."""
+    v, bot, _, c = _all_in(tmp_path)  # 0.12 BTC on $6,000; they hold 40 BTC on $1M
+    for move in (0.12, -0.12):
+        v.target_upnl = 1_000_000.0 * move
+        v.spot_usdc = lambda a, m=move: 1_000_000.0 * (1 + m) if a == TARGET else 0.0
+        v.equity[ME] = 6_000.0 * (1 + move)
+        for _ in range(30): _run(bot, c, 3600)  # also after 24 hours
+        assert v.orders == [], move
+
+
+def test_upgrade_with_a_wait_from_the_old_version_keeps_the_size(tmp_path):
+    """state.json from before `scale`: they deposited, the old wait still runs. Today's size is where we start."""
+    v, bot, _, c = _all_in(tmp_path)
+    _unified(v, 2_000_000.0, 40.0)
+    st = bot.state
+    st.scale.clear(); st.scale_cash = st.scale_te = 0.0; st.hold["BTC"] = c.t - 23 * 3600; st.save(bot.cfg.state_file)
+    again = CopyTrader(bot.cfg, v, clock=c)
+    again.start()
+    for _ in range(5): c.t += 3600; again.step()
+    assert v.orders == [] and v.pos[ME]["BTC"] == pytest.approx(0.12, rel=1e-3)
+
+
+def test_their_withdrawal_does_not_open_a_coin_that_was_too_small_to_copy(tmp_path):
+    v = FakeVenue(); v.mode = "unifiedAccount"
+    te = [1_000_000.0]
+    v.spot_usdc = lambda a: te[0] if a == TARGET else 0.0
+    v.pos[TARGET] = {}
+    bot, _, c = _guarded(tmp_path, v)
+    bot.start(); _run(bot, c)
+    v.pos[TARGET] = {"ETH": 1.0}  # $3,000: our share $9, under the $11 minimum
+    for _ in range(3): _run(bot, c)
+    assert "ETH" not in v.pos[ME]
+    te[0] = 400_000.0  # they take money out: the share would be $22.50
+    for _ in range(5): _run(bot, c, 60)
+    assert "ETH" not in v.pos[ME]

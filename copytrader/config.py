@@ -118,6 +118,7 @@ class Config:
     hold_hours: float = 0.0
     max_margin_pct: float = 0.0
     exchange_stop: bool = False
+    target_min_balance_usd: float = 0.0
 
     @property
     def base_url(self) -> str:
@@ -204,6 +205,7 @@ def load_config(env_file: Path) -> tuple[Config, list[str]]:
         hold_hours=_float("BALANCE_CHANGE_WAIT_HOURS", 24.0, 0.0, 720.0),
         max_margin_pct=_float("MAX_MARGIN_PCT", 0.70, 0.0, 1.0),
         exchange_stop=_bool("EXCHANGE_STOP", True),
+        target_min_balance_usd=_float("TARGET_MIN_BALANCE_USD", 0.0, 0.0),
     )
     if cfg.min_order_usd * (1 - cfg.slippage) < 10.0:
         # A sell goes out at mid * (1 - SLIPPAGE): below $10 there, Hyperliquid refuses it.

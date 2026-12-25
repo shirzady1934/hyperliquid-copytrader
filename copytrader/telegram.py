@@ -351,9 +351,12 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
             mine = snap["mine"]
             lines = [
                 f"{'⏸ **PAUSED**' if bot.paused else '▶️ **RUNNING**'} · {'LIVE, real money' if live else 'DRY RUN (no real orders)'}",
+                *(["🛑 New trades stopped: the trader's balance fell under your limit. Closes are still copied."] if bot.target_low else []),
                 "",
                 f"💰 **Balance: ${snap['my_equity']:,.2f}**",
             ]
+            if snap.get("my_free") is not None:
+                lines.append(f"🔓 Free (not in trades or orders): ${snap['my_free']:,.2f}")
             if snap.get("profit") is not None:
                 lines.append(f"📈 Profit since start: **{_money(snap['profit'])}**")
                 if abs(snap.get("net_deposits") or 0) >= 0.01:
@@ -372,13 +375,13 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
                 if r["coin"] in stops:
                     lines.append(f"🛡 Backup stop at {_price(stops[r['coin']])} (works even if the bot is off)")
                 if r["coin"] in hold:
-                    lines.append(f"✋ Not exactly the trader's share. Size stays until they trade, or for up to {bot.cfg.hold_hours:g} hours")
-                elif r["coin"] in share:
-                    lines.append("💵 Opened before you added money, so it did not grow with it")
+                    lines.append(f"✋ Not exactly your share after a balance change. Size stays for up to {bot.cfg.hold_hours:g} hours")
+                elif abs(share.get(r["coin"], 1.0) - 1) > bot.cfg.rebalance_threshold:
+                    lines.append("📌 Size kept since the trade: money was put in or taken out since then")
             lines += [
                 "",
                 f"🎯 **Trader you copy:** {bot.cfg.target_address[:6]}…{bot.cfg.target_address[-4:]}",
-                f"Balance ${snap['target_equity']:,.0f} · open trades: {len(snap['target'])}",
+                f"Balance ${snap['target_equity']:,.0f} · free ${snap['target_free']:,.0f} · open trades: {len(snap['target'])}",
                 f"You copy at {bot.cfg.multiplier:.0%} of their share",
             ]
             if snap["ignored"]:
@@ -419,11 +422,15 @@ def make_handler(bot: CopyTrader) -> Callable[[str], Any]:
             return "⏸ **PAUSED**\nThe bot sends no new orders. Your open trades stay open, and it will not close them when the trader does.\n\nTap ▶️ Resume to continue."
 
         if cmd == "/resume":
-            if not bot.paused:
+            if not bot.paused and not bot.target_low:
                 return "▶️ Already running."
-            bot.paused = False
+            was_low = bot.target_low
+            bot.paused = bot.target_low = False  # still under the limit: new trades stop again at the next check
             bot.wake.set()  # act now, not at the next check (which can be up to POLL_SECONDS away)
-            return "▶️ **RESUMED**\nThe bot copies the trader again. This may trade right away."
+            text = "▶️ **RESUMED**\nThe bot copies the trader again. This may trade right away."
+            if was_low:
+                text += "\n\nIf the trader's balance is still under your limit, new trades stop again."
+            return text
 
         if cmd == "/closeall":
             if args[:1] != ["confirm"]:

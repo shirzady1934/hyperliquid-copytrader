@@ -52,6 +52,7 @@ STOP_LIQ_GAP = 0.03  # ... but always this far before the liquidation price
 STOP_PX_TOLERANCE = 0.005
 STOP_VERIFY_SECONDS = 300.0
 STOP_RETRY_SECONDS = 60.0
+TARGET_LOW_CONFIRM = 60.0  # seconds the target must stay under TARGET_MIN_BALANCE_USD before new trades stop
 STOP_CONFIRM_GAP = 5.0  # seconds: the live feed can make checks 1 s apart, too close to call two readings
 COOLDOWN_START, COOLDOWN_MAX = 60.0, 1800.0
 LEDGER_PAGE_ROWS = 500  # the fewest rows a full answer of the ledger can have (time-range answers are capped)
@@ -70,6 +71,7 @@ class Venue(Protocol):
     """What the bot needs from the exchange. HyperliquidVenue implements it; tests use a fake."""
 
     signer_address: str | None
+    spot_hold: dict[str, float]  # address -> Spot USDC held by open trades and orders, at the last spot_usdc()
 
     def assets(self) -> dict[str, AssetInfo]: ...
     def user_state(self, address: str) -> dict[str, Any]: ...
@@ -109,6 +111,7 @@ class HyperliquidVenue:
         self._exchange = None
         self._wallet = None
         self.signer_address: str | None = None
+        self.spot_hold: dict[str, float] = {}
         if cfg.secret_key and not cfg.dry_run:
             from eth_account import Account
 
@@ -146,7 +149,9 @@ class HyperliquidVenue:
     def spot_usdc(self, address: str) -> float:
         for b in self.info.spot_user_state(address).get("balances", []):
             if b.get("coin") == "USDC":
+                self.spot_hold[address] = float(b.get("hold", 0))
                 return float(b.get("total", 0))
+        self.spot_hold[address] = 0.0
         return 0.0
 
     def abstraction(self, address: str) -> str:
@@ -289,13 +294,20 @@ class State:
     hold: dict[str, float] = field(default_factory=dict)  # coin -> when we began waiting after a balance change
     stops: dict[str, dict[str, float]] = field(default_factory=dict)  # coin -> our stop order on the exchange
     flows_seen: float | None = None  # your net deposits that open copies already account for
-    # coin -> [part of the full share we hold (0 to 1), target's size it belongs to]. Only for copies opened
-    # before you added money: they do not grow with it. No entry = full share.
+    # coin -> [part of the full share we hold (0 to 1), target's size it belongs to]. No entry = full share. Copies
+    # keep their size when your deposit or a bigger COPY_MULTIPLIER makes the full share bigger.
     share: dict[str, list[float]] = field(default_factory=dict)
     # After your account mode changed, deposits/withdrawals before `flows_from_ms` count as `flows_offset`
     # (read in the old mode, plus the change in how the balance is measured), and only later rows are read again.
     flows_offset: float = 0.0
     flows_from_ms: float = 0.0  # 0 = no mode change: read everything since start_ms
+    target_low: bool = False  # the target fell under TARGET_MIN_BALANCE_USD: no new trades until /resume
+    # coin -> [factor, target's size it belongs to]: money the target moved in or out since their last trade of
+    # the coin, as new cash / old cash. It cancels that money out of our copy's size. No entry = 1.
+    scale: dict[str, list[float]] = field(default_factory=dict)
+    scale_cash: float = 0.0  # the target's cash at the last check; 0 = not read yet
+    scale_te: float = 0.0  # ... and their whole balance
+    told_cash: float = 0.0  # their balance without open profit/loss when we last said money moved
 
     @classmethod
     def load(cls, path: Path) -> State:
@@ -322,6 +334,11 @@ class State:
                 {str(c): [float(v[0]), float(v[1])] for c, v in dict(d.get("share") or {}).items()},
                 flows_offset=float(d.get("flows_offset") or 0.0),
                 flows_from_ms=float(d.get("flows_from_ms") or 0.0),
+                target_low=bool(d.get("target_low")),
+                scale={str(c): [float(v[0]), float(v[1])] for c, v in dict(d.get("scale") or {}).items()},
+                scale_cash=float(d.get("scale_cash") or 0.0),
+                scale_te=float(d.get("scale_te") or 0.0),
+                told_cash=float(d.get("told_cash") or 0.0),
             )
         except (ValueError, TypeError, KeyError, IndexError) as e:  # bad JSON or UTF-8 (both ValueErrors), or values of the wrong type
             raise SystemExit(f"{path} is damaged ({e}). Check your positions in the app, then delete {path} to start fresh.") from None
@@ -345,6 +362,11 @@ class State:
             "share": self.share,
             "flows_offset": self.flows_offset,
             "flows_from_ms": self.flows_from_ms,
+            "target_low": self.target_low,
+            "scale": self.scale,
+            "scale_cash": self.scale_cash,
+            "scale_te": self.scale_te,
+            "told_cash": self.told_cash,
         }
         with open(tmp, "w") as f:
             f.write(json.dumps(data, indent=2))
@@ -388,6 +410,7 @@ class CopyTrader:
         # Set from the Telegram thread, read by the trading loop. Plain bools are safe to share;
         # only the trading loop writes the state file.
         self.paused = self.state.paused
+        self.target_low = self.state.target_low  # cleared by /resume from Telegram
         self.close_all_requested = False
         self.plan_only = False  # --once: run every check, show the orders, send none, save nothing
         # Latest view of both accounts, replaced whole each cycle so readers never see half an update.
@@ -420,10 +443,11 @@ class CopyTrader:
         self._my_recheck_at = self._target_recheck_at = -MODE_RECHECK_GAP  # last mode re-read caused by a jump
         self._last_target_equity = 0.0  # last reading we trusted
         self._low_target_at: float | None = None
+        self._target_low_since: float | None = None
+        self._scale_saved_cash = 0.0  # the target's cash in state.json's `scale_cash`
         self._missing: dict[str, float] = {}  # coin -> since when our copy is gone although we did not close it
         self._own_money: float | None = None  # our balance without deposits, at the last check where both agreed
         self._unsettled_at: float | None = None  # since when a deposit may be only half visible
-        self._hold_told: dict[str, float] = {}  # coin -> target's balance when we last reported that it changed
         self._gap_logged: set[str] = set()
         self._news: dict[str, str] = {}  # coin -> what the target did, sent together with what we did
         self._stops_checked_at = 0.0
@@ -584,8 +608,8 @@ class CopyTrader:
         self._refresh_assets()
         if not cfg.dry_run and now - self._agent_checked_at > AGENT_CHECK_SECONDS:
             self._check_agent()
-        if self.paused != self.state.paused:  # changed from Telegram: remember it across restarts
-            self.state.paused = self.paused
+        if (self.paused, self.target_low) != (self.state.paused, self.state.target_low):  # changed from Telegram: remember it across restarts
+            self.state.paused, self.state.target_low = self.paused, self.target_low
             self._save()
 
         target_state = self.venue.user_state(cfg.target_address)
@@ -698,6 +722,8 @@ class CopyTrader:
         # A $0 reading must not size trades from COPY_CAPITAL_USD instead of the real balance.
         equity = min(cfg.capital_usd, real_equity) if cfg.capital_usd > 0 else real_equity
         ratio = copy_ratio(equity, target_equity, cfg.multiplier)
+        self._follow_target_balance(target, mine, target_equity, target_equity - _upnl(target_state), ratio)
+        self._apply_new_multiplier(target, mine, ratio)  # first: your deposit below may clear the refs it reads
         settling = self._apply_own_flows(target, mine, ratio, real_equity, now)
         self._follow_shares(target)
 
@@ -720,7 +746,7 @@ class CopyTrader:
         else:
             # Nothing can be sized (an equity reads $0), but copies of coins the target has closed
             # are still closed: that needs no ratio.
-            closed = {c for c in self.state.owned & tradable if c not in target}
+            closed = {c for c in self.state.owned & tradable if c not in target or (c in mine and (mine[c].size > 0) != (target[c].size > 0))}
             orders = plan_orders({}, mine, closed, mids, self.assets, cfg.min_order_usd, cfg.rebalance_threshold)
             if not self._cannot_size:
                 self._cannot_size = True
@@ -732,6 +758,7 @@ class CopyTrader:
         orders = self._hold_balance_changes(orders, want, target, mine, mids, equity, target_equity, now)
         if settling:  # after the bookkeeping above, so a delayed add is not taken as copied
             orders = [o for o in orders if o.reason != "increase"]
+        orders = self._guard_target_min_balance(orders, target_equity, now)  # also after it, for the same reason
         self._forget_old_trades(target)
         self._report_target_changes(target, mids, ratio, want, tradable, yours)
         for c in sorted((yours & set(target) & tradable) - set(self.state.ignored)):
@@ -748,6 +775,8 @@ class CopyTrader:
             "dry_run": cfg.dry_run,
             "paused": self.paused,
             "my_equity": real_equity,
+            "my_free": None if cfg.dry_run else self._free(cfg.account_address, self._my_mode, my_state, real_equity),
+            "target_free": self._free(cfg.target_address, self._target_mode, target_state, target_equity),
             "start_equity": self.state.start_equity,
             "net_deposits": self._flows,
             "profit": profit,
@@ -762,7 +791,7 @@ class CopyTrader:
             "target": position_rows(target_state),
             "ignored": dict(self.state.ignored),
             "hold": dict(self.state.hold),
-            "share": {c: v[0] for c, v in self.state.share.items()},
+            "share": {c: (self.state.share[c][0] if c in self.state.share else 1.0) * self._scale(c) for c in set(self.state.share) | set(self.state.scale)},
             "stops": {c: s["px"] for c, s in self.state.stops.items()},
             "agent_valid_until": self.agent_valid_until,
             "cooldown": {c: until - now for (c, _ro), (until, _) in self._cooldown.items() if until > now},
@@ -852,6 +881,19 @@ class CopyTrader:
                     del self._cooldown[key]
                 if self._last_problem.get(c) != "yours":
                     self._last_problem.pop(c, None)
+
+    def _free(self, addr: str, mode: str, state: dict[str, Any], equity: float) -> float:
+        """Money not held by open trades or waiting orders."""
+        hold = self.venue.spot_hold.get(addr, 0.0)  # read with the balance this check
+        if mode in UNIFIED_MODES:
+            return max(equity - hold, 0.0)  # Spot USDC "hold" covers perp margin and orders
+        perps = account_value(state)
+        if "withdrawable" in state:  # Hyperliquid's own figure: what margin and resting orders leave
+            free = float(state["withdrawable"] or 0)
+        else:
+            free = perps - float((state.get("marginSummary") or {}).get("totalMarginUsed") or 0)
+        spot = equity - perps  # Spot USDC, when it is counted in the balance (TARGET_INCLUDE_SPOT)
+        return max(free + (max(spot - hold, 0.0) if spot > 0 else 0.0), 0.0)
 
     def _target_equity(self, target_state: dict[str, Any], now: float) -> float:
         """All the money the target trades with, whatever their account mode."""
@@ -989,13 +1031,13 @@ class CopyTrader:
 
     def _end_hold(self, coin: str) -> None:
         self.state.hold.pop(coin, None)
-        self._hold_told.pop(coin, None)
         self._gap_logged.discard(coin)
 
     def _forget_sync(self, coin: str) -> None:
         self.state.ref.pop(coin, None)
         self.state.ref_equity.pop(coin, None)
         self.state.share.pop(coin, None)
+        self.state.scale.pop(coin, None)
         self._end_hold(coin)
 
     def _apply_own_flows(
@@ -1032,23 +1074,11 @@ class CopyTrader:
         if ratio <= 0:
             return False  # cannot size now: handle it on a later check
         self._own_money, st.flows_seen = own, self._flows
-        for c in st.owned & set(mine) & set(target):
-            size, t = mine[c].size, target[c].size
-            if (size > 0) != (t > 0):
-                continue
-            base = st.ref.get(c, t)  # the target's size our copy belongs to: what they added since is new
-            if (base > 0) != (t > 0):
-                base = t
-            part = size / (base * ratio)
-            if part < 1:
-                st.share[c] = [part, base]
-            else:
-                st.share.pop(c, None)
+        self._keep_open_copies(target, mine, ratio, shrink=moved < 0)
         if moved < 0:  # match the smaller balance now, do not wait as for the target's withdrawals
             st.ref.clear()
             st.ref_equity.clear()
             st.hold.clear()
-            self._hold_told.clear()
             self._gap_logged.clear()
         self._save()
         log.info("you %s $%.2f; copies kept at part of their full share: %s", "added" if moved > 0 else "took out", abs(moved),
@@ -1057,26 +1087,160 @@ class CopyTrader:
             self.notify(f"💵 **You added ${moved:,.2f}**\nYour open trades stay the same size. The new money is used for what the trader opens or adds from now on.")
         return False
 
+    def _keep_open_copies(self, target: dict[str, Position], mine: dict[str, Position], ratio: float, shrink: bool) -> None:
+        """Open copies keep their size: remember what part of the full share each one is. With `shrink` (you took
+        money out, or lowered COPY_MULTIPLIER) a copy above its full share gets no entry, so it is made smaller at once."""
+        st = self.state
+        for c in st.owned & set(mine) & set(target):
+            size, t = mine[c].size, target[c].size
+            if (size > 0) != (t > 0):
+                continue
+            base = st.ref.get(c, t)  # the target's size our copy belongs to: what they added since is new
+            if (base > 0) != (t > 0):
+                base = t
+            part = size / (base * ratio * self._scale(c))  # against the full share at the target's old balance
+            if part < 1 or not shrink:
+                st.share[c] = [part, base]
+            else:
+                st.share.pop(c, None)
+
+    def _apply_new_multiplier(self, target: dict[str, Position], mine: dict[str, Position], ratio: float) -> None:
+        """A bigger COPY_MULTIPLIER is used for what the target opens or adds from now on: buying more of an
+        open trade now would enter it late, at today's price. A smaller one makes open copies smaller at once."""
+        st = self.state
+        old = st.ref_multiplier
+        if not old or old == self.cfg.multiplier or ratio <= 0:
+            return  # first start, no change, or nothing can be sized yet: try again on the next check
+        self._keep_open_copies(target, mine, ratio, shrink=self.cfg.multiplier < old)
+        # A ref says our copy matches the target at that size. Only the copies with a part still do; the others
+        # change size now, and a ref left for them would hold that as a balance change for 24 hours.
+        st.ref = {c: base for c, (_part, base) in st.share.items()}
+        st.ref_equity.clear()
+        st.hold.clear()
+        st.ref_multiplier = self.cfg.multiplier
+        self._save()
+        log.info("COPY_MULTIPLIER %.2f -> %.2f; copies kept at part of their full share: %s", old, self.cfg.multiplier,
+                 {c: round(v[0], 3) for c, v in self.state.share.items()} or "none")
+        if self.plan_only:
+            return
+        text = f"📏 **Copy size changed: {old:g} → {self.cfg.multiplier:g}**"
+        if st.owned & set(mine):
+            text += ("\nYour open trades stay the same size. The new size is used for what the trader opens or adds from now on."
+                     if self.cfg.multiplier > old else "\nYour open trades are made smaller now, to the new size.")
+        self.notify(text)
+
+    def _follow_target_balance(
+        self, target: dict[str, Position], mine: dict[str, Position], target_equity: float, target_cash: float, ratio: float,
+    ) -> None:
+        """Money the target puts in or takes out without a trade must not resize our copies: until they trade a
+        coin again, its copy keeps its size, and their next trade there is copied at the new balance, not as a jump.
+        Measured on their cash, the balance without open profit or loss: a price move changes their balance and
+        ours by the same share, and the ratio of the two already keeps the copy right."""
+        st = self.state
+        if target_cash <= 0 or target_equity <= 0:
+            return  # cannot be read: keep the last one
+        prev, prev_te, before = st.scale_cash, st.scale_te, self._prev_target
+        if prev <= 0 or prev_te <= 0:
+            # First check: today's sizes are where we start, also a copy still waiting from before this version.
+            st.scale_cash = st.told_cash = target_cash
+            st.scale_te = target_equity
+            if ratio > 0:
+                for c in st.owned & set(mine) & set(target):
+                    t, size = target[c].size, mine[c].size
+                    part = st.share[c][0] if c in st.share else 1.0
+                    if (t > 0) == (size > 0):
+                        st.scale[c] = [size / (t * ratio * part), t]
+            self._save()
+            return
+        if before is not None and {c: p.size for c, p in before.items()} != {c: p.size for c, p in target.items()}:
+            # A trade moves its profit or loss from open into cash, so here the money moved is the change of the
+            # whole balance: prices hardly move between two checks.
+            moved = target_equity - prev_te
+            if abs(moved) < EQUITY_DROP * prev_te:
+                k = (prev + moved) / prev
+                st.told_cash += target_cash - prev - moved  # the trade's profit is not money put in
+            else:
+                k = target_cash / prev  # a jump this big is money moved, or a bad reading the next check undoes
+        else:
+            k = target_cash / prev
+        st.scale_cash, st.scale_te = target_cash, target_equity
+        held = st.owned & set(mine) & set(target)
+        # Our copies, and coins we skipped (too small) that are tracked already: a withdrawal must not make those big
+        # enough to open late. Right after a restart we do not know what they held before, so only our copies.
+        coins = held | ((set(st.scale) | set(st.share)) & set(target)) if before is not None else held
+        if before is not None and abs(k - 1) < EQUITY_DROP:
+            # Start tracking a skipped coin only on a calm check: one opened while their balance read wrong would
+            # get the correction of that reading without ever having had the reading.
+            for c in set(target) - set(st.ignored) - set(mine) - set(st.scale) - set(st.share):
+                if c in before:
+                    st.scale[c] = [1.0, before[c].size]
+                    coins.add(c)
+        if k == 1:
+            return
+        for c in coins - set(st.ignored):
+            if before is not None and c not in before:
+                continue  # opened since the last check: sized at their new balance
+            entry = st.scale.get(c) or st.share.get(c)
+            if entry:
+                base = entry[1]
+            else:
+                base = before[c].size if before and c in before else st.ref.get(c, target[c].size)
+            if base == 0 or (base > 0) != (target[c].size > 0):
+                continue
+            st.scale[c] = [self._scale(c) * k, base]
+        self._report_balance_change(target_cash)
+        if abs(target_cash / self._scale_saved_cash - 1) > 0.001 if self._scale_saved_cash else True:
+            self._scale_saved_cash = target_cash  # factors and cash are saved together, so a restart stays right
+            self._save()
+
+    def _report_balance_change(self, target_cash: float) -> None:
+        """Tell when the target put money in or took it out: their balance without open trades' profit or loss
+        moved by BALANCE_MOVED since we last told. Price swings alone never send this."""
+        st = self.state
+        base = st.told_cash
+        if base <= 0 or abs(target_cash / base - 1) < BALANCE_MOVED:
+            return
+        st.told_cash = target_cash
+        what = "took money out" if target_cash < base else "added money"
+        log.info("the target %s: $%.0f -> $%.0f, without trading; copies keep their size", what, base, target_cash)
+        if not self.plan_only:
+            self.notify(f"💸 **The trader {what}**\n${base:,.0f} → ${target_cash:,.0f}, without trading.\n\n"
+                        "Your open trades stay the same size until the trader trades them again. "
+                        "Then only their change is copied.")
+
+    def _scale(self, coin: str) -> float:
+        return self.state.scale[coin][0] if coin in self.state.scale else 1.0
+
     def _follow_shares(self, target: dict[str, Position]) -> None:
-        """What the target adds is copied at the full share, what they sell makes our copy smaller by the same part."""
+        """What the target adds is copied at the full share and their current balance; what they sell makes our
+        copy smaller by the same part."""
         st, changed = self.state, False
-        for c, (part, base) in list(st.share.items()):
+        for c in set(st.share) | set(st.scale):
+            part, base = st.share.get(c) or [1.0, st.scale[c][1]]
+            factor = self._scale(c)
             t = target[c].size if c in target else 0.0
             if t == base:
                 continue
             changed = True
             if t == 0 or (t > 0) != (base > 0):
-                del st.share[c]  # closed or turned around: the next trade uses the full balance
-            else:
-                if abs(t) > abs(base):
-                    part = (part * abs(base) + abs(t) - abs(base)) / abs(t)
+                st.share.pop(c, None)  # closed or turned around: the next trade uses the full balance
+                st.scale.pop(c, None)
+                continue
+            if abs(t) > abs(base):
+                added = abs(t) - abs(base)
+                held = part * factor * abs(base)  # what our copy stands for, in the target's units
+                part = (part * abs(base) + added) / abs(t)
+                factor = (held + added) / (part * abs(t))
+            if c in st.share:
                 st.share[c] = [part, t]
+            if c in st.scale:
+                st.scale[c] = [factor, t]
         if changed:
             self._save()
 
     def _at_share(self, target: dict[str, Position]) -> dict[str, Position]:
         share = self.state.share
-        return {c: replace(p, size=p.size * share[c][0]) if c in share else p for c, p in target.items()}
+        return {c: replace(p, size=p.size * (share[c][0] if c in share else 1.0) * self._scale(c)) for c, p in target.items()}
 
     def _check_vanished(self, target: dict[str, Position], mine: dict[str, Position]) -> set[str]:
         """Our copy is gone although the bot did not close it: the stop order on the exchange fired, it was
@@ -1115,6 +1279,32 @@ class CopyTrader:
         self._last_target_equity, self._low_target_at = target_equity, None
         return orders
 
+    def _guard_target_min_balance(self, orders: list[Order], target_equity: float, now: float) -> list[Order]:
+        """Under TARGET_MIN_BALANCE_USD the target may be gambling with what is left: their closes and sells
+        are still copied, but nothing is opened or added. After a minute under it, this lasts until /resume."""
+        floor = self.cfg.target_min_balance_usd
+        if floor <= 0:
+            return orders
+        if target_equity >= floor:
+            self._target_low_since = None
+        else:
+            if self._target_low_since is None:
+                self._target_low_since = now
+            if not self.target_low and now - self._target_low_since >= TARGET_LOW_CONFIRM:
+                self.target_low = self.state.target_low = True
+                self._save()
+                log.warning("target balance %.0f is under TARGET_MIN_BALANCE_USD %.0f: no new trades until /resume", target_equity, floor)
+                self.notify(f"🛑 **New trades STOPPED**\nThe trader's balance is ${target_equity:,.0f}, under your limit of ${floor:,.0f}.\n\n"
+                            "The bot opens and adds nothing now. It still closes and sells when the trader does, "
+                            "and your stop-loss stays active.\n\nTap ▶️ Resume to copy new trades again.")
+        if self._new_trades_stopped():
+            return [o for o in orders if o.reduce_only]
+        return orders
+
+    def _new_trades_stopped(self) -> bool:
+        """Latched, or the target's balance is under TARGET_MIN_BALANCE_USD right now and may latch."""
+        return self.target_low or self._target_low_since is not None
+
     def _cap_margin(
         self, orders: list[Order], target: dict[str, Position], mine: dict[str, Position],
         my_state: dict[str, Any], mids: dict[str, float], equity: float,
@@ -1149,14 +1339,11 @@ class CopyTrader:
         mine: dict[str, Position], mids: dict[str, float], equity: float,
         target_equity: float, now: float,
     ) -> list[Order]:
-        """Copy the target's TRADES at once, but not their deposits and withdrawals: those change what share of
-        their money a position is, without them trading. Wait BALANCE_CHANGE_WAIT_HOURS before following."""
+        """A copy off its share without the target trading (your balance moved, or small changes were skipped)
+        waits BALANCE_CHANGE_WAIT_HOURS before it is resized. The target's own trades are copied at once."""
         st = self.state
         saved = (dict(st.ref), dict(st.ref_equity), dict(st.hold), st.ref_multiplier)
-        if st.ref_multiplier != self.cfg.multiplier:  # you changed the copy size: apply it now
-            st.ref.clear()
-            st.ref_equity.clear()
-            st.hold.clear()
+        if not st.ref_multiplier:  # first start; a later change is handled by _apply_new_multiplier
             st.ref_multiplier = self.cfg.multiplier
         planned = {o.coin for o in orders}
         for c in set(want) & set(mine) & st.owned - planned:
@@ -1169,7 +1356,12 @@ class CopyTrader:
                 st.ref_equity.setdefault(c, target_equity)
         out: list[Order] = []
         exposure = sum(abs(mine[c].size) * mids.get(c, 0.0) for c in mine if c in st.owned)
-        too_big = exposure > self.cfg.max_total_leverage * equity * (1 + self.cfg.rebalance_threshold)
+        # After the orders that are not held: an add of theirs is copied at once, so the cuts that make room for
+        # it under MAX_TOTAL_LEVERAGE must not wait, or the account sits above the limit until the next check.
+        adding = sum(o.size * mids.get(o.coin, 0.0) for o in orders if not o.reduce_only and o.reason not in ("increase", "reduce"))
+        adding += sum(o.size * mids.get(o.coin, 0.0) for o in orders if o.reason == "increase" and o.coin in target
+                      and o.coin in st.ref and abs(target[o.coin].size) / abs(st.ref[o.coin]) - 1 > SIZE_MOVED)
+        too_big = exposure + adding > self.cfg.max_total_leverage * equity * (1 + self.cfg.rebalance_threshold)
         for o in orders:
             ref, t = st.ref.get(o.coin), target.get(o.coin)
             if self.cfg.hold_hours <= 0 or o.reason not in ("increase", "reduce") or ref is None or t is None:
@@ -1188,27 +1380,18 @@ class CopyTrader:
                 out.append(o)
                 continue
             if now - since >= HOLD_NOTICE_SECONDS:
-                self._report_hold(o.coin, grew, target_equity)
+                self._report_hold(o.coin, grew)
         if saved != (st.ref, st.ref_equity, st.hold, st.ref_multiplier):
             self._save()
         return out
 
-    def _report_hold(self, coin: str, grew: bool, target_equity: float) -> None:
-        """Say that their balance changed only if it really did. A gap also comes from small trades we skipped."""
-        base = self._hold_told.get(coin) or self.state.ref_equity.setdefault(coin, target_equity)
-        change = target_equity / base - 1 if base > 0 else 0.0
-        if (change <= -BALANCE_MOVED) if grew else (change >= BALANCE_MOVED):
-            self._hold_told[coin] = target_equity
-            what = "took money out (or their balance fell)" if grew else "added money (or their balance grew)"
-            text = (f"{coin}: the target {what}: ${base:,.0f} -> ${target_equity:,.0f}, without trading. Your position stays "
-                    f"the same size until they trade, or for {self.cfg.hold_hours:g} hours.")
-            log.info(text)
-            self.notify(f"💸 **The trader {what}**\n${base:,.0f} → ${target_equity:,.0f}, without trading.\n\n"
-                        f"Your {coin} trade stays the same size until they trade, or for {self.cfg.hold_hours:g} hours.")
-        elif coin not in self._hold_told and coin not in self._gap_logged:
+    def _report_hold(self, coin: str, grew: bool) -> None:
+        """Log once that a copy waits. The target's balance moving never starts a wait (see _follow_target_balance):
+        it is your balance, or small changes that were skipped, so there is nothing to tell you."""
+        if coin not in self._gap_logged:
             self._gap_logged.add(coin)
-            log.info("%s: your copy is a little %s than the target's share (small changes were skipped). Waiting for their next trade, or %g hours",
-                     coin, "smaller" if grew else "bigger", self.cfg.hold_hours)
+            log.info("%s: your copy is a little %s than its share (your balance moved, or small changes were skipped). "
+                     "Waiting for their next trade, or %g hours", coin, "smaller" if grew else "bigger", self.cfg.hold_hours)
 
     # ---- stop orders on the exchange (work even if this server is down) ----------
 
@@ -1346,6 +1529,8 @@ class CopyTrader:
             note = ""
             if coin in self.state.ignored:
                 note = "⏸ Not copied: this trade is from before the bot started"
+            elif b is not None and (a is None or (a.size > 0) != (b.size > 0) or abs(b.size) > abs(a.size)) and self._new_trades_stopped():
+                note = "⏸ Not copied: new trades are stopped, the trader's balance is under your limit"
             elif b is not None and (a is None or (a.size > 0) != (b.size > 0)):
                 # New or flipped position: say what our copy is worth, so a skipped copy is not a mystery.
                 least = self.cfg.min_order_usd
@@ -1526,6 +1711,7 @@ class CopyTrader:
         profit = "not known right now" if diff is None else f"{'+' if diff >= 0 else '-'}${abs(diff):,.2f}"
         lines = [
             f"☀️ **Daily check: the bot is {'PAUSED' if self.paused else 'running'}**",
+            *(["🛑 New trades stopped: the trader's balance fell under your limit. Tap ▶️ Resume to copy again."] if self.target_low else []),
             f"💰 Balance: ${s['my_equity']:,.2f}",
             f"📈 Profit since start: {profit}",
             f"📊 Open trades: {len(s['mine'])}",
@@ -1563,6 +1749,9 @@ class CopyTrader:
         )
         if self.paused:
             self.notify("⏸ **Bot is PAUSED**\nIt was paused before the restart. Tap ▶️ Resume to copy again.")
+        elif self.target_low:
+            self.notify("🛑 **New trades are STOPPED**\nThe trader's balance fell under your limit before the restart. "
+                        "Closes are still copied.\n\nTap ▶️ Resume to copy new trades again.")
         failures = 0
         last_heartbeat = time.monotonic()
         while not stop_flag():
@@ -1587,7 +1776,7 @@ class CopyTrader:
                 last_heartbeat = time.monotonic()
                 self.notify(self.heartbeat_text())
             self._sleep(delay, stop_flag)
-        if self.paused != self.state.paused:  # a /pause or /resume that came after the last check
-            self.state.paused = self.paused
+        if (self.paused, self.target_low) != (self.state.paused, self.state.target_low):  # a /pause or /resume after the last check
+            self.state.paused, self.state.target_low = self.paused, self.target_low
             self._save()
         log.info("stopped by user; open positions are left as they are")

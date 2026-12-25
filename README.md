@@ -22,8 +22,13 @@ can't leave you out of sync: the next check fixes it.
   (it tells you if the money is in Spot), and you're above the stop level.
 - **API wallet expiry:** checked every 6 hours. Telegram warns you 14, 7, 3 and 1 day(s) before it expires;
   `/status` shows the date.
-- **Copies trades, not deposits:** when the target only deposits or withdraws, the bot keeps your position for up to
-  `BALANCE_CHANGE_WAIT_HOURS` (24) instead of selling or buying. Their own sells and closes are copied at once.
+- **Copies trades, not deposits:** when the target's balance moves without a trade (money in or out, or their
+  profit or loss), your open trades keep their size until they trade that coin again. Then only their change is
+  copied: what they add at their new balance, what they sell as the same part of the trade. Never a jump.
+- **Stops when the target is nearly empty:** with `TARGET_MIN_BALANCE_USD` set, a target balance under it for a
+  minute stops new trades until `/resume`. Their closes and sells are still copied.
+- **A bigger `COPY_MULTIPLIER` does not grow open trades:** it is used for what the target opens or adds
+  after the restart. A smaller one makes open trades smaller at once.
 - **Your deposits do not grow open trades:** the new money is used only for what the target opens or adds after it.
   Your withdrawals make open copies smaller at once if they are above their share of what is left.
 - **Backup stop on the exchange:** `EXCHANGE_STOP=true` keeps a reduce-only stop order on Hyperliquid just past the
